@@ -39,3 +39,22 @@ def check_case_scope(client, config: McpServerConfig, case_id: int) -> str | Non
     if err or not isinstance(case, dict) or case.get("id") != case_id:
         return _SCOPE_UNKNOWN
     return None if case_in_scope(case, config) else _SCOPE_DENIED
+
+
+def check_child_scope(client, config: McpServerConfig, record: dict) -> str | None:
+    """Authorize the parent on the very record being returned, never a caller hint."""
+    if not scope_required(config):
+        return None
+    ids = []
+    for key in ("container", "container_id"):
+        if key not in record:
+            continue
+        value = record[key]
+        if isinstance(value, dict):
+            value = value.get("id")
+        if type(value) is not int or value <= 0:
+            return _SCOPE_UNKNOWN
+        ids.append(value)
+    if len(set(ids)) != 1:
+        return _SCOPE_UNKNOWN
+    return check_case_scope(client, config, ids[0])

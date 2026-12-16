@@ -41,3 +41,28 @@ class AuthorizationTests(unittest.TestCase):
         self.client.get.return_value = (dict(self.allowed, label="private"), None)
         self.assertTrue(self.invoke("get_case", case_id=7)["isError"])
         self.client.get.assert_called_once_with("container/7")
+
+    def test_child_detail_uses_actual_parent_not_caller_hint(self):
+        for tool, key in (("get_artifact", "artifact_id"), ("get_playbook_run", "run_id")):
+            for parent in ({}, {"container": True}, {"container_id": 0},
+                           {"container": 7, "container_id": 8}, {"container": 8}):
+                with self.subTest(tool=tool, parent=parent):
+                    record = dict(parent, name="PRIVATE", message="PRIVATE")
+                    self.client.get.side_effect = [(record, None), (dict(self.allowed, id=8, label="other"), None)]
+                    reply = self.invoke(tool, **{key: 21}, case_id=7)
+                    self.assertTrue(reply["isError"])
+                    self.assertNotIn("PRIVATE", str(reply))
+
+    def test_allowed_child_parent_shapes(self):
+        for parent in ({"container": 7}, {"container_id": 7}, {"container": {"id": 7}}):
+            with self.subTest(parent=parent):
+                self.client.get.side_effect = [(parent, None), (self.allowed, None)]
+                self.assertFalse(self.invoke("get_artifact", artifact_id=21)["isError"])
+                self.client.get.assert_called_with("container/7")
+        self.client.get.side_effect = [({"container": 7}, None), (self.allowed, None)]
+        self.assertFalse(self.invoke("get_playbook_run", run_id=21)["isError"])
+
+    def test_action_history_requires_case_access(self):
+        self.client.get.return_value = (dict(self.allowed, severity="low"), None)
+        self.assertTrue(self.invoke("list_action_runs", case_id=7)["isError"])
+        self.client.get.assert_called_once_with("container/7")

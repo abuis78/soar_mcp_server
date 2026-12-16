@@ -33,7 +33,7 @@ from typing import Any, Optional
 
 import requests
 
-from soar_mcp_authorization import case_in_scope, check_case_scope
+from soar_mcp_authorization import case_in_scope, check_case_scope, check_child_scope
 from soar_mcp_config import (
     GATE_TOOLS,
     POLICY_MODE_INVALID,
@@ -1362,7 +1362,10 @@ def tool_get_artifact(client: SoarApiClient, config: McpServerConfig, args: dict
     if err:
         return f"Error fetching artifact {artifact_id}: {err}"
     if not isinstance(data, dict):
-        return f"Unexpected response for artifact {artifact_id}."
+        return f"Error: Unexpected response for artifact {artifact_id}."
+    scope_err = check_child_scope(client, config, data)
+    if scope_err:
+        return scope_err
     note_hits(1)  # D22: one artifact record returned
 
     cef = data.get("cef") or {}
@@ -1483,7 +1486,10 @@ def tool_get_playbook_run(client: SoarApiClient, config: McpServerConfig, args: 
     if err:
         return f"Error fetching playbook run {run_id}: {err}"
     if not isinstance(data, dict):
-        return f"Unexpected response for run {run_id}."
+        return f"Error: Unexpected response for run {run_id}."
+    scope_err = check_child_scope(client, config, data)
+    if scope_err:
+        return scope_err
 
     status = data.get("status", "unknown")
 
@@ -1519,6 +1525,9 @@ def tool_list_action_runs(client: SoarApiClient, config: McpServerConfig, args: 
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
+    scope_err = check_case_scope(client, config, case_id)
+    if scope_err:
+        return scope_err
     limit = min(int(args.get("limit") or 20), config.max_results)
 
     data, err = client.get(
