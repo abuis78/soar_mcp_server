@@ -185,9 +185,14 @@ under `local/` is **not** preserved:
 | `local/asset_overrides.json` | ❌ removed on upgrade | Re-created by **Test Connectivity** |
 | `local/mcp_tokens.sqlite3` (scoped MCP tokens) | ❌ removed on upgrade | **Re-mint** tokens after upgrade |
 
-**After every upgrade:**
-1. Run **Test Connectivity** (re-syncs the asset config → `local/`, restores `base_url`).
-2. If you use scoped MCP tokens, **re-mint** them (`mint mcp token`).
+**Before upgrading**, pause MCP traffic and save any custom `local/mcp.conf` outside the app directory.
+If you plan to keep scoped tokens from v1.21.0, follow [Migration from JSON](#migration-from-json)
+before installing the new version.
+
+**After upgrading**, restore custom restrictions and any JSON store you intend to migrate
+before the first token store access. Run **Test Connectivity** to apply the asset configuration.
+If you started with an empty store, mint replacement scoped tokens and update clients.
+Verify the expected tools and access restrictions before resuming traffic.
 
 For a persistent `base_url` that does not depend on re-running Test Connectivity,
 set the **asset config Base URL** (survives upgrades) rather than `mcp.conf`
@@ -759,6 +764,13 @@ tail -f /var/log/phantom/soar/phantom.log | grep soar_mcp_handler
 ---
 
 ## Changelog
+
+### v1.22.0 (2026-12-16) — Centralized authorization and SQLite token storage
+
+- Tool discovery, direct calls and held actions share authorization checks. Case restrictions also apply to related records.
+- Workers on the same host share scoped token revocations and rate limits through SQLite transactions.
+- Test Connectivity reports storage failures when scoped tokens are enabled. New credentials require Fernet encryption.
+- **Upgrade note.** Read [Migration from JSON](#migration-from-json) before installation to preserve existing scoped tokens.
 
 ### v1.21.0 (2026-11-16) — app version in list_apps
 **No behaviour change apart from the extra field.**
