@@ -79,7 +79,7 @@ class PrincipalCountsTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         TokenStore._instances.clear()
-        self.store = TokenStore.for_path(Path(self._tmp.name) / "mcp_tokens.json")
+        self.store = TokenStore.for_path(Path(self._tmp.name) / "mcp_tokens.sqlite3")
         self._orig_default = TokenStore.default
         TokenStore.default = classmethod(lambda cls, s=self.store: s)
 

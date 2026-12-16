@@ -299,16 +299,22 @@ class SoarMcpConnector(BaseConnector):
                 self.debug_print(f"[MCP] SOAR API check failed: {exc}")
                 self.save_progress("SOAR API check failed — verifying config only.")
 
-        # Purge expired/revoked tokens older than 90 days (lazy housekeeping)
+        # Opening the store also runs any pending migration. A broken store
+        # must be visible before the operator starts sending scoped requests.
         purged = 0
-        if TokenStore is not None and config.scoped_tokens_enabled:
+        if config.scoped_tokens_enabled:
+            if TokenStore is None:
+                return action_result.set_status(phantom.APP_ERROR, "Scoped token storage is unavailable.")
             try:
                 purged = TokenStore.default().purge_expired()
                 if purged:
                     self.save_progress(f"Purged {purged} expired/revoked MCP token(s).")
             except Exception as exc:
-                self.debug_print(f"[MCP] Token purge skipped: {exc}")
-                self.save_progress("Token purge skipped.")
+                self.debug_print(f"[MCP] Scoped token storage check failed: {exc}")
+                return action_result.set_status(
+                    phantom.APP_ERROR,
+                    "Scoped token storage check failed. Check the local database, migration and debug log.",
+                )
 
         posture = build_posture_report(config)
         action_result.add_data({

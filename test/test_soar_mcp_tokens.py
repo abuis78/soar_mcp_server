@@ -5,12 +5,11 @@ Run from the repository root:
 """
 from __future__ import annotations
 
-import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from soar_mcp_tokens import (PRINCIPAL_HUMAN, TokenStore, broker_allowed_tools, normalise_principal,
                              sanitise_args_for_audit)
@@ -20,7 +19,7 @@ from soar_mcp_config import McpServerConfig, ALL_TOOLS, READ_ONLY_TOOLS
 class TokenStoreTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.store_path = Path(self._tmp.name) / "mcp_tokens.json"
+        self.store_path = Path(self._tmp.name) / "mcp_tokens.sqlite3"
         TokenStore._instances.clear()  # reset singleton
         self.store = TokenStore.for_path(self.store_path)
 
@@ -63,12 +62,9 @@ class TokenStoreTest(unittest.TestCase):
     def test_expired_token_rejected(self):
         m = self.store.mint(label="carol", soar_user_id="carol",
                             soar_call_token="ph_carol", lifetime_days=1)
-        state = self.store._load()
-        for e in state.tokens:
-            if e["id"] == m.id:
-                e["expires_at"] = int(time.time()) - 10
-        self.store._save(state)
-        v = self.store.verify(m.raw_token)
+        with patch("soar_mcp_tokens.time.time", return_value=m.expires_at):
+            v = self.store.verify(m.raw_token)
+            self.assertFalse(self.store.list()[0].is_active)
         self.assertFalse(v.valid)
         self.assertEqual(v.reason, "expired")
 
@@ -117,7 +113,7 @@ class PrincipalTypeTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.store_path = Path(self._tmp.name) / "mcp_tokens.json"
+        self.store_path = Path(self._tmp.name) / "mcp_tokens.sqlite3"
         TokenStore._instances.clear()
         self.store = TokenStore.for_path(self.store_path)
 
@@ -199,29 +195,6 @@ class PrincipalTypeTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self._mint(principal_type="agent", agent_id=aid)
         self.assertEqual(self.store.list(), [])
-
-    def test_legacy_entry_without_field_reads_as_mensch(self):
-        m = self._mint()
-        # Simulate a store written before the field existed.
-        data = json.loads(self.store_path.read_text())
-        for e in data["tokens"]:
-            e.pop("principal_type", None)
-            e.pop("agent_id", None)
-        self.store_path.write_text(json.dumps(data))
-        TokenStore._instances.clear()
-        fresh = TokenStore.for_path(self.store_path)
-        v = fresh.verify(m.raw_token)
-        self.assertTrue(v.valid)
-        self.assertEqual(v.principal_type, PRINCIPAL_HUMAN)
-        self.assertIsNone(v.agent_id)
-        self.assertEqual(fresh.list()[0].principal_type, PRINCIPAL_HUMAN)
-
-    def test_store_version_unchanged(self):
-        self._mint(principal_type="agent", agent_id="a1")
-        data = json.loads(self.store_path.read_text())
-        self.assertEqual(data["version"], 1)
-        self.assertEqual(data["tokens"][0]["principal_type"], "agent")
-        self.assertEqual(data["tokens"][0]["agent_id"], "a1")
 
     def test_normalise_principal_helper(self):
         self.assertEqual(normalise_principal(None), ("mensch", None))

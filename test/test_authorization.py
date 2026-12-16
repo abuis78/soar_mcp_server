@@ -152,7 +152,7 @@ class ScopedTokenIntegrationTests(unittest.TestCase):
             cfg = McpConfigLoader(root).load()
             self.assertTrue(cfg.scoped_tokens_required)
             self.assertTrue(cfg.scoped_tokens_enabled)
-            path = root / "local/mcp_tokens.json"
+            path = root / "local/mcp_tokens.sqlite3"
             admin, worker = TokenStore(path), TokenStore(path)
             token = admin.mint(label="test", soar_user_id="user", soar_call_token="dummy", allowed_tools=["get_case"])
 

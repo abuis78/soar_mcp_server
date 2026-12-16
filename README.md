@@ -183,7 +183,7 @@ under `local/` is **not** preserved:
 | **Asset config** (Base URL, Auth Token, tool checkboxes, `enable_test_harness`, …) | ✅ yes — stored in SOAR's DB | — (this is the persistent store) |
 | `local/mcp.conf` (incl. `[server] base_url`) | ❌ removed on upgrade | Put **Base URL** in the **asset config** instead |
 | `local/asset_overrides.json` | ❌ removed on upgrade | Re-created by **Test Connectivity** |
-| `local/mcp_tokens.json` (scoped MCP tokens) | ❌ removed on upgrade | **Re-mint** tokens after upgrade |
+| `local/mcp_tokens.sqlite3` (scoped MCP tokens) | ❌ removed on upgrade | **Re-mint** tokens after upgrade |
 
 **After every upgrade:**
 1. Run **Test Connectivity** (re-syncs the asset config → `local/`, restores `base_url`).
@@ -368,7 +368,7 @@ Manage the asset under **SOAR UI → Apps → SOAR MCP Server → Asset Settings
 
 - **Case scope.** Case lists filter individual records. Case notes, artifacts and action history require an authorized parent when label or severity restrictions apply. Artifact and playbook run details use the parent returned by SOAR. An unavailable, ambiguous or unauthorized parent blocks the request. Existing case writes check scope before policy evaluation. New test containers must satisfy the configured restrictions.
 - **Write inputs.** Send positive integer case and playbook IDs and JSON booleans. Artifact creation cannot implicitly run automation. Use an explicitly authorized playbook. Deletion requires a readable, in-scope target even with `confirm=true`.
-- **Token settings.** A true scoped-token setting in either the asset or the selected `mcp.conf` takes effect. Requiring scoped tokens also enables verification. Test a scoped client before requiring scoped tokens and verify a legacy credential is refused afterward. Workers reread the token store under an exclusive file lock. This assumes one shared local filesystem with working POSIX locks. Revocation applies to subsequent requests.
+- **Token settings.** A true scoped-token setting in either the asset or the selected `mcp.conf` takes effect. Requiring scoped tokens also enables verification. Test a scoped client before requiring scoped tokens and verify a legacy credential is refused afterward. See [Scoped token storage](#scoped-token-storage) for migration and deployment limits.
 - **Approvals.** Only scoped humans can submit local approvals. A changed approval threshold requires a fresh request. In service mode, every reviewer using `approve_action` needs permission for both the gate and the held write. Direct redemption requires the original requester identity and principal type. Repeated calls must pass current scope checks. When confirmation is enabled, finish it before redeeming a single-use grant by re-call. Completing `approve_action` still counts as confirmation.
 
 The app uses one set of asset overrides and local stores per installation. Separate asset URLs do not isolate tenants. Test against disposable cases with permitted and forbidden labels, a revoked token and an approver whose allow-list excludes the held tool before deploying.
@@ -468,8 +468,8 @@ risk can only **escalate** (never relax), and critical asset/identity targets fo
 2-person. **Fail-safe:** an unknown category, a config/load error, or a missing
 approver identity **holds or denies — never auto-runs**.
 
-**Approvals** reuse scoped MCP tokens for the approver identity (`soar_user_id`);
-the token store is file-backed, `fcntl`-locked, single-use, and TTL-bound.
+**Approvals** use scoped MCP tokens for the approver identity (`soar_user_id`).
+The separate approval store uses file locks and issues single-use approvals with a time limit.
 
 **Enable it (recommended):** Asset config → check **`policy_enabled`** and
 **`tool_run_playbook`** → Save → Test Connectivity → **reconnect your MCP client once**.
@@ -611,6 +611,38 @@ argument (1–128 chars, letters/digits/`._:-`; refused as `denied:missing_broke
 `list_assets`, `get_action_schema`, `export_playbook`, …) stay unbounded. Broker tokens minted
 before v1.18.0 without an allow-list keep full read access; `diagnose_soar_mcp_environment`
 flags them (`broker_tokens_without_allow_list`) — re-mint and revoke.
+
+### Scoped token storage
+
+All MCP workers on one SOAR host must use the same `local/mcp_tokens.sqlite3` file.
+Each verification checks the current token, accounts for the sliding 60-second rate limit
+and records the last successful use in one transaction. A committed revocation blocks
+subsequent verifications. It cannot cancel a request already authorized. Storage errors
+reject scoped requests, including when legacy authentication is allowed.
+
+The database is created with mode `0600`. It stores salted MCP token hashes and
+Fernet-encrypted SOAR credentials. By default the database also holds the encryption
+key, so protect it like a credential. To keep the key separate, supply the same
+`SOAR_MCP_FERNET_KEY` to every worker before minting tokens and keep it stable.
+New credentials require `cryptography`. Legacy SOAR tokens retain per-process rate limits.
+
+Use a local filesystem. Separate hosts have independent revocations and rate limits.
+Do not put the SQLite database on a network share to coordinate a cluster.
+
+#### Migration from JSON
+
+1. Stop old workers before switching versions. A normal SOAR reinstall clears `local/`.
+   Re-mint tokens after a clean install. To preserve tokens, securely retain the **latest**
+   `local/mcp_tokens.json` and restore it before the first SQLite access, with the original
+   external key if one was configured. A stale snapshot can restore revoked access.
+2. Run **Test Connectivity** with scoped tokens enabled, or run **List MCP Tokens**.
+   On first use the store imports version 1 JSON in a transaction and then renames the
+   source to `mcp_tokens.json.migrated`. A failed import leaves the original available
+   for correction. Inspect the debug log and retry. Never run JSON and SQLite workers together.
+3. Verify the expected identities, scopes and revocations before resuming traffic.
+   Protect the archive and remove it securely after verification. It may contain legacy
+   Base64-wrapped credentials. SQLite encrypts these during import. Do not restore the
+   archive over an active database or use it as a rollback after new revocations.
 
 ### Write Tool Safety
 
