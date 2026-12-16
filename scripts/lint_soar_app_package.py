@@ -39,7 +39,7 @@ _REQUIRED_MANIFEST_FIELDS = ["app_version", "main_module", "rest_handler", "appi
 # files carry style warnings that can keep the app pinned to 3.9.
 _EXCLUDED_PREFIXES = [
     f"{_TOP}/releases/", f"{_TOP}/local/", f"{_TOP}/.git/",
-    f"{_TOP}/scripts/", f"{_TOP}/.github/",
+    f"{_TOP}/scripts/", f"{_TOP}/.github/", f"{_TOP}/test/",
 ]
 
 
@@ -107,7 +107,7 @@ def lint_archive(path: str) -> dict:
                 errors.append(f"unsafe member ({reason}): {m.name}")
             if _is_blocked_name(m.name):
                 errors.append(f"blocked file in package: {m.name}")
-            if any(m.name.startswith(p) for p in _EXCLUDED_PREFIXES):
+            if any(m.name.startswith(p) or m.name == p.rstrip("/") for p in _EXCLUDED_PREFIXES):
                 errors.append(f"release/local artifact must be excluded: {m.name}")
 
         # Required files present.

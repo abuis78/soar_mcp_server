@@ -1,7 +1,7 @@
 """Unit tests for soar_mcp_tokens.TokenStore.
 
-Run from inside the phantom_soar_mcp_server/ directory:
-    python3 -m unittest test_soar_mcp_tokens -v
+Run from the repository root:
+    python3 -m unittest test.test_soar_mcp_tokens -v
 """
 from __future__ import annotations
 

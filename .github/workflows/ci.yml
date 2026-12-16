@@ -27,10 +27,10 @@ jobs:
           pip install requests cryptography pylint
 
       - name: Syntax gate — compileall
-        run: python -m compileall -q *.py scripts/*.py
+        run: python -m compileall -q *.py scripts/*.py test/
 
       - name: Unit tests
-        run: python -m unittest discover -p "test_*.py" -v
+        run: python -m unittest discover -s test -t . -p "test_*.py" -v
 
       # SOAR's 3.13-readiness criterion is a clean pylint run. E0401 (import-error)
       # is disabled because `phantom` is only importable inside SOAR, not in CI.

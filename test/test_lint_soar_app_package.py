@@ -118,6 +118,21 @@ class PackageLinterTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertTrue(any("test_something.py" in e for e in r["errors"]))
 
+    def test_test_directory_blocked(self):
+        for path in ("test/__init__.py", "test/fixtures/case.json"):
+            with self.subTest(path=path):
+                members = _clean_members()
+                members[f"{_TOP}/{path}"] = b"x"
+                result = self._lint(members)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(path in error for error in result["errors"]))
+
+    def test_empty_test_directory_blocked(self):
+        directory = tarfile.TarInfo(f"{_TOP}/test")
+        directory.type = tarfile.DIRTYPE
+        result = self._lint(_clean_members(), extra=[directory])
+        self.assertFalse(result["ok"])
+
     def test_scripts_dir_blocked(self):
         m = _clean_members()
         m[f"{_TOP}/scripts/tool.py"] = b"x"

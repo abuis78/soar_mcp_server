@@ -915,6 +915,17 @@ Implements Phase 1 of the `soar_mcp_server` rebuild specification (SPEC-MCP v0.1
 
 **Pull Requests:** Fork → branch → commit → PR. Include tests for new tools; update `LIVE_TOOLS.md`.
 
+### Running tests
+
+Run the suite from the repository root with Python 3.13, `requests` and `cryptography` installed.
+
+```bash
+python3 -m unittest discover -s test -t . -p 'test_*.py' -v
+```
+
+To run just the authorization tests, use `python3 -m unittest test.test_authorization -v`.
+Exclude the entire `test/` directory when building the SOAR app package.
+
 ---
 
 ## Credits

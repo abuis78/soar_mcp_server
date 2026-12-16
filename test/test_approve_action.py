@@ -17,7 +17,7 @@ from soar_mcp_config import ALL_TOOLS, GATE_TOOLS, READ_ONLY_TOOLS, McpServerCon
 from soar_mcp_handler import SoarMcpRestHandler
 from soar_mcp_tokens import Principal, TokenVerification
 from soar_mcp_tools import TOOL_SCHEMAS, _WRITE_TOOLS, call_tool
-from test_policy_service_gate import _FakeClient, _HANDLER_PATCH, _cfg, _principal
+from .test_policy_service_gate import _FakeClient, _HANDLER_PATCH, _cfg, _principal
 
 
 def _human(user):
