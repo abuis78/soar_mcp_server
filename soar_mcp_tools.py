@@ -33,8 +33,11 @@ from typing import Any, Optional
 
 import requests
 
+from soar_mcp_authorization import (
+    PERMISSIONS, WRITE_TOOLS as _WRITE_TOOLS, case_in_scope, check_case_scope, check_child_scope,
+    check_write_scope, scoped_human, tool_denial,
+)
 from soar_mcp_config import (
-    GATE_TOOLS,
     POLICY_MODE_INVALID,
     POLICY_MODE_SERVICE,
     READ_ONLY_TOOLS,
@@ -173,9 +176,6 @@ def _err_str(info: dict) -> str:
 
 
 logger = logging.getLogger(__name__)
-
-# ── SOAR severity ordering (for min_severity filtering) ───────────────────────
-_SEVERITY_ORDER = {"high": 4, "medium": 3, "low": 2, "informational": 1, "": 0}
 
 # ── SOAR status labels ─────────────────────────────────────────────────────────
 _VALID_STATUSES = {"open", "closed", "resolved", "new", "in_progress"}
@@ -1178,42 +1178,6 @@ TOOL_SCHEMAS: dict[str, dict] = {
 # ==============================================================================
 
 
-def _case_in_scope(case: dict, config: McpServerConfig) -> bool:
-    """Return True if a case passes the configured MCP access controls
-    (min_severity and allowed_labels).
-
-    Enforced consistently across ALL case-accessing tools so the controls
-    cannot be bypassed via get_case/search_cases/list_artifacts/list_case_notes
-    (issue #41).
-    """
-    if config.min_severity:
-        min_sev = _SEVERITY_ORDER.get(config.min_severity, 0)
-        if _SEVERITY_ORDER.get((case.get("severity") or "").lower(), 0) < min_sev:
-            return False
-    if config.allowed_labels:
-        if (case.get("label") or "") not in config.allowed_labels:
-            return False
-    return True
-
-
-def _scope_guard(client: SoarApiClient, config: McpServerConfig, case_id: int) -> Optional[str]:
-    """Return an error string if the parent case is outside MCP scope, else None.
-
-    Used by child-object tools (list_artifacts, list_case_notes) so they cannot
-    be used to read data from cases the label/severity controls forbid (#41).
-    Only fetches the parent case when access controls are actually configured;
-    fails open on a transient fetch error (SOAR token remains the primary auth).
-    """
-    if not (config.min_severity or config.allowed_labels):
-        return None
-    case, err = client.get(f"container/{case_id}")
-    if err or not isinstance(case, dict):
-        return None
-    if not _case_in_scope(case, config):
-        return f"Case #{case_id} is outside the MCP-allowed scope (label/severity restriction)."
-    return None
-
-
 def tool_list_cases(client: SoarApiClient, config: McpServerConfig, args: dict) -> str:
     """List SOAR cases with optional filters."""
     limit = min(int(args.get("limit") or 20), config.max_results)
@@ -1246,7 +1210,7 @@ def tool_list_cases(client: SoarApiClient, config: McpServerConfig, args: dict) 
 
     # Apply the configured access controls (min_severity + allowed_labels).
     if scope_filtering:
-        items = [c for c in items if _case_in_scope(c, config)]
+        items = [c for c in items if case_in_scope(c, config)]
 
     note_hits(min(len(items), limit))  # D22: rows returned, observed here
     if not items:
@@ -1275,8 +1239,8 @@ def tool_get_case(client: SoarApiClient, config: McpServerConfig, args: dict) ->
 
     # Enforce the configured MCP access controls (issue #41) — a case outside
     # the allowed labels / below min_severity must not be readable by ID either.
-    if not _case_in_scope(data, config):
-        return f"Case #{case_id} is outside the MCP-allowed scope (label/severity restriction)."
+    if not case_in_scope(data, config):
+        return "Error: Case is outside the MCP-allowed scope (label/severity restriction)."
     note_hits(1)  # D22: one case record returned
 
     # Fetch artifact count
@@ -1342,7 +1306,7 @@ def tool_search_cases(client: SoarApiClient, config: McpServerConfig, args: dict
     items = data if isinstance(data, list) else data.get("data", [])
     # Enforce the configured MCP access controls (issue #41).
     if scope_filtering:
-        items = [c for c in items if _case_in_scope(c, config)]
+        items = [c for c in items if case_in_scope(c, config)]
     note_hits(min(len(items), limit))  # D22: rows returned, observed here
     if not items:
         return f"No cases found matching '{query}'."
@@ -1360,9 +1324,6 @@ def tool_list_artifacts(client: SoarApiClient, config: McpServerConfig, args: di
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = _scope_guard(client, config, case_id)
-    if scope_err:
-        return scope_err
     art_type = args.get("artifact_type", "")
     limit = config.max_items_per_case
 
@@ -1400,7 +1361,10 @@ def tool_get_artifact(client: SoarApiClient, config: McpServerConfig, args: dict
     if err:
         return f"Error fetching artifact {artifact_id}: {err}"
     if not isinstance(data, dict):
-        return f"Unexpected response for artifact {artifact_id}."
+        return f"Error: Unexpected response for artifact {artifact_id}."
+    scope_err = check_child_scope(client, config, data)
+    if scope_err:
+        return scope_err
     note_hits(1)  # D22: one artifact record returned
 
     cef = data.get("cef") or {}
@@ -1426,9 +1390,6 @@ def tool_list_case_notes(client: SoarApiClient, config: McpServerConfig, args: d
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = _scope_guard(client, config, case_id)
-    if scope_err:
-        return scope_err
 
     data, err = client.get("note", params={"_filter_container_id": case_id, "page_size": config.max_items_per_case})
     if err:
@@ -1521,7 +1482,10 @@ def tool_get_playbook_run(client: SoarApiClient, config: McpServerConfig, args: 
     if err:
         return f"Error fetching playbook run {run_id}: {err}"
     if not isinstance(data, dict):
-        return f"Unexpected response for run {run_id}."
+        return f"Error: Unexpected response for run {run_id}."
+    scope_err = check_child_scope(client, config, data)
+    if scope_err:
+        return scope_err
 
     status = data.get("status", "unknown")
 
@@ -1829,7 +1793,7 @@ def tool_create_artifact(client: SoarApiClient, config: McpServerConfig, args: d
         "type": art_type,
         "cef": cef_data,
         "source_data_identifier": f"mcp_created_{name}",
-        "run_automation": bool(args.get("run_automation", False)),
+        "run_automation": False,
     }
     data, err = client.post("artifact", body)
     if err:
@@ -1920,34 +1884,27 @@ def tool_delete_container(client: SoarApiClient, config: McpServerConfig, args: 
     # Safety (#117): a container counts as suite-owned (safe to delete) if its
     # label matches the configured test label OR its name starts with the
     # configured test-name prefix (e.g. "mcp_"). This works even where the label
-    # isn't literally "test". Anything else needs confirm=true.
-    confirm = bool(args.get("confirm", False))
+    # is not literally "test". An explicit confirmation cannot override scope.
+    confirm = args.get("confirm") is True
     test_label = (getattr(config, "test_container_label", "test") or "test").lower()
     name_prefix = getattr(config, "test_container_name_prefix", "mcp_") or "mcp_"
     existing, get_err = client.get(f"container/{container_id}")
-    if not isinstance(existing, dict):
-        # #126: fail-safe — if we cannot READ the container we cannot verify it is
-        # a test container, so refuse to delete unless the caller forces it.
-        if not confirm:
-            return (
-                f"Refusing to delete container #{container_id}: could not read it to "
-                f"verify it is a test container ({get_err or 'unexpected response'}). "
-                "Re-call with confirm=true if you are sure it is safe to delete."
-            )
-    else:
-        label = (existing.get("label") or "").lower()
-        cname = existing.get("name") or ""
-        suite_owned = (label == test_label) or cname.startswith(name_prefix)
-        if not suite_owned and not confirm:
-            return (
-                f"Refusing to delete container #{container_id}: label "
-                f"'{existing.get('label') or 'none'}' != configured test label "
-                f"'{test_label}' and name does not start with '{name_prefix}'. This does "
-                "not look like an MCP test container. Re-call with confirm=true if you "
-                "are sure, or set [safety] test_container_label / "
-                "test_container_name_prefix to match your test objects."
-            )
-
+    if get_err or not isinstance(existing, dict) or existing.get("id") != container_id:
+        return f"Error: Refusing to delete container #{container_id}: could not read it to verify ownership."
+    if not case_in_scope(existing, config):
+        return "Error: Refusing to delete a container outside the MCP-allowed scope."
+    label = (existing.get("label") or "").lower()
+    cname = existing.get("name") or ""
+    suite_owned = (label == test_label) or cname.startswith(name_prefix)
+    if not suite_owned and not confirm:
+        return (
+            f"Error: Refusing to delete container #{container_id}: label "
+            f"'{existing.get('label') or 'none'}' != configured test label "
+            f"'{test_label}' and name does not start with '{name_prefix}'. This does "
+            "not look like an MCP test container. Re-call with confirm=true if you "
+            "are sure, or set [safety] test_container_label / "
+            "test_container_name_prefix to match your test objects."
+        )
     data, err = client.delete(f"container/{container_id}")
     if err:
         # #117: a create/update-capable token often still lacks delete permission.
@@ -5106,8 +5063,7 @@ _TOOL_HANDLERS = {
     "list_custom_functions": tool_list_custom_functions,
     "get_custom_function": tool_get_custom_function,
     "detect_custom_function_capabilities": tool_detect_custom_function_capabilities,
-    # Custom Function draft write (#159) — NOT in READ_ONLY_TOOLS, so _WRITE_TOOLS
-    # picks them up automatically and the #50 confirmation gate applies.
+    # Custom Function draft writes (#159).
     "create_custom_function_draft": tool_create_custom_function_draft,
     "update_custom_function_draft": tool_update_custom_function_draft,
     # Capability detection (v1.10.0+)
@@ -5115,12 +5071,6 @@ _TOOL_HANDLERS = {
     # Visual playbook pre-edit audit (v1.11.0+)
     "audit_visual_playbook": tool_audit_visual_playbook,
 }
-
-
-# ── Write-tool confirmation gate (issue #50) ──────────────────────────────────
-# Write tools are those with a handler that are not read-only.
-# Gate tools (approve_action) are neither read nor write tools (SPEC-MCP Phase 3.4).
-_WRITE_TOOLS: frozenset[str] = frozenset(_TOOL_HANDLERS) - READ_ONLY_TOOLS - GATE_TOOLS
 
 
 # ── Agent context on every write tool (SPEC-MCP MCP-W07, concept OQ-12) ──────
@@ -5509,6 +5459,8 @@ def _policy_gate(
                 json.dumps(decision.to_dict(), default=str))
 
     if decision.gate == Gate.ALLOW:
+        if arguments.get("approval_token") or arguments.get("freigabe_id"):
+            return "⛔ Policy changed. Request the action again without the stale approval."
         return None
     if decision.gate == Gate.DENY:
         return f"⛔ Blocked by policy (DENY): {decision.reason}"
@@ -5517,14 +5469,14 @@ def _policy_gate(
     needed = decision.needed_approvers
     # freigabe_id is accepted as an alias of approval_token (SPEC-MCP Phase 3.3,
     # concept step 3.2): same store, same semantics, nothing else changes.
-    key_args = {k: v for k, v in arguments.items() if k not in ("approval_token", "freigabe_id")}
+    key_args = {k: v for k, v in arguments.items() if k not in ("approval_token", "freigabe_id", "confirm_token")}
     provided = arguments.get("approval_token") or arguments.get("freigabe_id")
     head = (f"  Playbook: {name or pid} | Category: {category or 'unknown'} | "
             f"Gate: {decision.gate.name}\n")
 
     # The approver identity is the scoped-token soar_user_id. Without a scoped
     # token there is no accountable approver -> fail-safe HOLD (never executes).
-    if not actor_id:
+    if not actor_id or principal is None or principal.legacy:
         return (
             f"⏸ Approval required by policy — {needed} distinct approver(s).\n" + head +
             "  This SOAR MCP token is not a scoped token, so no accountable approver "
@@ -5546,7 +5498,9 @@ def _policy_gate(
             "The token is valid for 10 minutes and only for these exact arguments."
         )
 
-    res = store.submit(str(provided), "run_playbook", key_args, actor_id)
+    if not scoped_human(principal):
+        return "⛔ Only scoped human analysts can approve a held playbook."
+    res = store.submit(str(provided), "run_playbook", key_args, actor_id, current_needed=needed)
     logger.info("[soar_mcp.policy] approval status=%s have=%d need=%d approver=%s pid=%s",
                 res.status, res.have, res.need, actor_id, pid)
     if res.approved:
@@ -5579,15 +5533,17 @@ def call_tool(
     actor_id is the scoped-token soar_user_id of the caller (None for legacy
     full tokens); the policy layer uses it as the accountable approver identity.
     principal (SPEC-MCP MCP-W04) is the full caller identity (type, token_id,
-    agent_id) for the Policy Manager adapter. When principal is given and
-    actor_id is not, actor_id is derived from it; existing callers that pass
-    only actor_id keep working unchanged.
+    agent_id) for the Policy Manager adapter. The verified principal takes precedence over actor_id.
+    A caller without a principal cannot approve.
 
     Returns a text string as the MCP content response.
     Never raises; errors are returned as text.
     """
-    if actor_id is None and principal is not None:
+    if principal is not None:
         actor_id = principal.actor_id
+    denial = tool_denial(tool_name, config, principal)
+    if denial:
+        return "⛔ " + denial.message
     handler = _TOOL_HANDLERS.get(tool_name)
     if handler is None:
         return f"Unknown tool: '{tool_name}'"
@@ -5599,6 +5555,21 @@ def call_tool(
         from policy.service_gate import approve_action as _approve_action
         return _approve_action(arguments, client, config, principal,
                                dispatch=lambda held_tool, held_args: _TOOL_HANDLERS[held_tool](client, config, held_args))
+
+    # Case collections and record-derived parents are checked on the returned
+    # data. Caller-supplied case IDs must pass before any child request.
+    if tool_name in READ_ONLY_TOOLS and PERMISSIONS[tool_name].resource == "case_id":
+        denied = check_case_scope(client, config, arguments.get("case_id"))
+        if denied:
+            return denied
+    if tool_name in _WRITE_TOOLS:
+        mode = policy_effective_mode(config)
+        if mode == POLICY_MODE_INVALID:
+            from policy.service_gate import invalid_policy_mode_message
+            return invalid_policy_mode_message()
+        denied = check_write_scope(tool_name, arguments, client, config)
+        if denied:
+            return denied
 
     # Resolve run_playbook's playbook_name -> playbook_id BEFORE any gate, so a
     # name invocation can never bypass the policy gate (#148). Canonicalize to
@@ -5617,24 +5588,39 @@ def call_tool(
     #   policy_mode "service" -> Policy Manager decides EVERY write tool (MCP-W01)
     #   anything else         -> invalid: every write tool refused (fail-closed)
     # Read tools never pass through a gate.
+    # Grants are single-use. On redemption, finish any required confirmation
+    # before the approval is consumed. Ordinary calls still see policy first.
+    redeeming = False
     if tool_name in _WRITE_TOOLS:
-        mode = policy_effective_mode(config)
-        if mode == POLICY_MODE_INVALID:
-            from policy.service_gate import invalid_policy_mode_message
-            logger.warning("[soar_mcp.policy] policy_mode invalid -> refusing write tool %s", tool_name)
-            return invalid_policy_mode_message()
+        redeeming = (bool(arguments.get("freigabe_id")) if mode == POLICY_MODE_SERVICE else
+                     tool_name == "run_playbook" and config.policy_enabled and
+                     bool(arguments.get("approval_token") or arguments.get("freigabe_id")))
+        if redeeming:
+            preview = _maybe_require_confirmation(tool_name, arguments, config)
+            if preview:
+                return preview
         if mode == POLICY_MODE_SERVICE:
             from policy.service_gate import decide_write_tool
             policy_msg = decide_write_tool(tool_name, arguments, client, config, principal,
                                            collect_values=_collect_case_artifact_values,
                                            start_approval=_start_approval_playbook)
         else:
-            policy_msg = _policy_gate(tool_name, arguments, client, config, actor_id, principal)
+            try:
+                policy_msg = _policy_gate(tool_name, arguments, client, config, actor_id, principal)
+            except (OSError, ImportError):
+                logger.error("[soar_mcp.policy] Approval storage or locking failed")
+                return "⛔ Unable to save approval state. Nothing was executed."
         if policy_msg is not None:
             return policy_msg
-    gate = _maybe_require_confirmation(tool_name, arguments, config)
-    if gate is not None:
-        return gate
+        if mode == POLICY_MODE_SERVICE or (config.policy_enabled and tool_name == "run_playbook"):
+            # The case may have changed during a policy round trip.
+            denied = check_write_scope(tool_name, arguments, client, config)
+            if denied:
+                return denied
+    if not redeeming:
+        gate = _maybe_require_confirmation(tool_name, arguments, config)
+        if gate is not None:
+            return gate
     try:
         result = handler(client, config, arguments)
         if config.log_tool_calls:

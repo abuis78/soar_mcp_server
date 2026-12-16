@@ -78,18 +78,12 @@ class ApprovalStore:
         return {}
 
     def _save(self, data: dict) -> None:
-        try:
-            os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            tmp = self._path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
-            os.replace(tmp, self._path)
-            try:
-                os.chmod(self._path, 0o600)
-            except Exception:
-                pass
-        except Exception:
-            pass
+        # Never acknowledge a grant if its consumption failed to persist.
+        tmp = self._path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            os.chmod(tmp, 0o600)
+            json.dump(data, fh)
+        os.replace(tmp, self._path)
 
     @staticmethod
     def _prune(data: dict) -> dict:
@@ -100,29 +94,12 @@ class ApprovalStore:
     @contextlib.contextmanager
     def _file_lock(self):
         """Exclusive cross-process lock around read-modify-write (mirrors #127)."""
-        try:
-            import fcntl
-        except Exception:
-            yield
-            return
-        fd = None
-        try:
-            os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            fd = open(self._path + ".lock", "w", encoding="utf-8")
+        import fcntl
+
+        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+        with open(self._path + ".lock", "w", encoding="utf-8") as fd:
             fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
-        except Exception:
-            if fd is not None:
-                fd.close()
-            fd = None
-        try:
-            yield
-        finally:
-            if fd is not None:
-                try:
-                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
-                fd.close()
+            yield  # Closing the file releases the lock, including on exceptions.
 
     # --- API -----------------------------------------------------------------
 
@@ -144,7 +121,8 @@ class ApprovalStore:
             self._save(data)
         return token
 
-    def submit(self, token: str, tool: str, args: dict, approver_id: str) -> ApprovalResult:
+    def submit(self, token: str, tool: str, args: dict, approver_id: str,
+               *, current_needed: Optional[int] = None) -> ApprovalResult:
         """Record one approval from approver_id. Returns the resulting state.
 
         - approved : the needed number of *distinct* approvers is met (token consumed)
@@ -171,6 +149,8 @@ class ApprovalStore:
                 return ApprovalResult("invalid")
 
             needed = int(entry[3])
+            if current_needed is not None and current_needed != needed:
+                return ApprovalResult("invalid")
             approvers = list(entry[4]) if isinstance(entry[4], list) else []
             if entry[5] and approver == entry[5]:
                 return ApprovalResult("self_approval", have=len(approvers), need=needed)

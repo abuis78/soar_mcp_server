@@ -50,6 +50,7 @@ Copyright 2026 Andreas Buis. Licensed for use with the SOAR MCP Server app.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -268,6 +269,7 @@ class Principal:
     agent_id: Optional[str] = None
     label: Optional[str] = None
     legacy: bool = False
+    allowed_tools: Optional[frozenset[str]] = None
 
     @classmethod
     def from_verification(cls, tv: Optional["TokenVerification"]) -> "Principal":
@@ -280,6 +282,7 @@ class Principal:
             agent_id=getattr(tv, "agent_id", None) if getattr(tv, "principal_type", None) == PRINCIPAL_AGENT else None,
             label=getattr(tv, "label", None),
             legacy=False,
+            allowed_tools=frozenset(tv.allowed_tools) if tv.allowed_tools is not None else None,
         )
 
     @property
@@ -340,7 +343,7 @@ class _StoreState:
 
 
 class TokenStore:
-    """File-backed scoped MCP token store. Thread-safe within a process."""
+    """File-backed scoped MCP token store. Serializes readers and writers sharing the same local file."""
 
     _instance_lock = threading.Lock()
     _instances: dict[str, "TokenStore"] = {}
@@ -349,7 +352,6 @@ class TokenStore:
         self._path = store_path
         self._lock = threading.Lock()
         self._rate = _RateLimiter()
-        self._state: Optional[_StoreState] = None
 
     # ── Singleton accessor keyed on path ──────────────────────────────────────
     @classmethod
@@ -369,13 +371,21 @@ class TokenStore:
             return inst
 
     # ── I/O ───────────────────────────────────────────────────────────────────
+    @contextlib.contextmanager
+    def _locked_state(self):
+        """Lock a stable sibling file across reload, authorization and any save."""
+        import fcntl
+
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, open(str(self._path) + ".lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            yield self._load()
+
     def _load(self) -> _StoreState:
-        if self._state is not None:
-            return self._state
         if not self._path.exists():
-            self._state = _StoreState(fernet_key=_new_fernet_key())
-            self._save(self._state)
-            return self._state
+            state = _StoreState(fernet_key=_new_fernet_key())
+            self._save(state)
+            return state
         try:
             with open(self._path, encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -388,23 +398,19 @@ class TokenStore:
         )
         if not raw.get("fernet_key"):
             self._save(state)
-        self._state = state
         return state
 
     def _save(self, state: _StoreState) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
+            os.chmod(tmp, 0o600)
             json.dump({
                 "version": state.version,
                 "fernet_key": state.fernet_key,
                 "tokens": state.tokens,
             }, fh, indent=2)
         os.replace(tmp, self._path)
-        try:
-            os.chmod(self._path, 0o600)
-        except Exception:
-            pass
 
     # ── Mint ──────────────────────────────────────────────────────────────────
     def mint(
@@ -449,8 +455,7 @@ class TokenStore:
         if ptype == PRINCIPAL_BROKER:
             allowed_tools_list = broker_allowed_tools(allowed_tools)
 
-        with self._lock:
-            state = self._load()
+        with self._locked_state() as state:
             entry = {
                 "id": token_id,
                 "label": label.strip()[:128],
@@ -494,8 +499,7 @@ class TokenStore:
         if not presented or not presented.startswith(_TOKEN_PREFIX):
             return None
 
-        with self._lock:
-            state = self._load()
+        with self._locked_state() as state:
             now = int(time.time())
             for entry in state.tokens:
                 expected = _hash_token(presented, entry["salt"])
@@ -507,7 +511,7 @@ class TokenStore:
                                              label=entry.get("label"),
                                              reason="revoked")
                 exp = entry.get("expires_at")
-                if exp is not None and exp < now:
+                if exp is not None and exp <= now:
                     return TokenVerification(valid=False, token_id=entry["id"],
                                              label=entry.get("label"),
                                              reason="expired")
@@ -543,8 +547,7 @@ class TokenStore:
 
     # ── List ─────────────────────────────────────────────────────────────────
     def list(self, *, include_revoked: bool = False) -> list[TokenSummary]:
-        with self._lock:
-            state = self._load()
+        with self._locked_state() as state:
             out = []
             for e in state.tokens:
                 if not include_revoked and e.get("revoked_at") is not None:
@@ -565,8 +568,7 @@ class TokenStore:
 
     # ── Revoke ───────────────────────────────────────────────────────────────
     def revoke(self, token_id: str) -> bool:
-        with self._lock:
-            state = self._load()
+        with self._locked_state() as state:
             for e in state.tokens:
                 if e["id"] == token_id and e.get("revoked_at") is None:
                     e["revoked_at"] = int(time.time())
@@ -580,8 +582,7 @@ class TokenStore:
         """Remove tokens that have been expired OR revoked for N+ days."""
         cutoff = int(time.time()) - older_than_days * 86400
         removed = 0
-        with self._lock:
-            state = self._load()
+        with self._locked_state() as state:
             kept = []
             for e in state.tokens:
                 exp = e.get("expires_at")

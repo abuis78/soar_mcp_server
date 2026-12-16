@@ -305,7 +305,7 @@ class ApprovalPlaybookTest(_Base):
         self.assertNotIn(("get", "playbook"), self.client.calls)
 
     def test_container_id_is_used_as_case(self):
-        self.call("create_artifact", {"container_id": 12, "name": "a"}, cfg=self._cfg_on())
+        self.call("delete_container", {"container_id": 12}, cfg=self._cfg_on())
         self.assertEqual(self._runs()[0]["container_id"], 12)
 
     def test_no_case_no_start(self):
@@ -506,11 +506,10 @@ class AgentRulesTest(_Base):
         self.call("run_playbook", {"case_id": 1, "playbook_id": 7, "agent_confidence": 0.3})
         self.assertEqual(self.stub.calls[-1][1]["kontext"]["agent_konfidenz"], 0.3)
 
-    def test_broker_principal_also_goes_through_decide(self):
+    def test_broker_principal_cannot_write_even_via_dispatch(self):
         out = self.call("add_case_note", {"case_id": 1, "note": "n"}, principal=_principal("broker"))
-        self.assertEqual(out, "ran:add_case_note")
-        self.assertEqual(self.stub.calls[-1][1]["kontext"]["principal_type"], "broker")
-        self.assertEqual(self.stub.calls[-1][1]["kontext"]["initiator"], "alice")
+        self.assertIn("not a read tool", out)
+        self.assertEqual(self.stub.calls, [])
 
 
 class DryRunTest(_Base):
@@ -631,13 +630,14 @@ class RedeemTest(_Base):
         self.assertTrue(out.startswith("⛔"))
         self.assertEqual(self.stub.calls, [])
 
-    def test_redeem_skips_decide_and_agent_context_check(self):
-        """The held request was validated at hold time; redemption needs no new context."""
+    def test_different_principal_cannot_redeem_another_callers_approval(self):
+        """A different principal must request a new decision."""
         fid = self._hold(noetig=1)
         self.stub.approve(fid, "bob")
         out = self.call("add_case_note", dict(self.ARGS, freigabe_id=fid), principal=_principal("agent", "a1"))
-        self.assertEqual(out, "ran:add_case_note")
-        self.assertNotIn("decide", [c[0] for c in self.stub.calls])
+        self.assertIn("original requester", out)
+        self.assertNotIn("consume", [c[0] for c in self.stub.calls])
+        self.assertIsNotNone(self.held.get(fid))
 
     def test_legacy_mode_ignores_service_redeem_path(self):
         out = self.call("add_case_note", dict(self.ARGS, freigabe_id="ap-1"), cfg=_cfg(mode=""))
@@ -669,9 +669,9 @@ class HaltTest(_Base):
         self.assertEqual([c[0] for c in self.stub.calls], ["halt_status"])
         self.assertIsNotNone(self.held.get("ap-1"))
 
-    def test_humans_brokers_and_legacy_keep_working(self):
+    def test_humans_and_legacy_keep_working(self):
         self.stub.halted = True
-        for p in (_principal(), _principal("broker"), _principal("legacy")):
+        for p in (_principal(), _principal("legacy")):
             with self.subTest(principal=p.principal_type + ("/legacy" if p.legacy else "")):
                 self.stub.calls.clear()
                 out = self.call("add_case_note", {"case_id": 1, "note": "n"}, principal=p)

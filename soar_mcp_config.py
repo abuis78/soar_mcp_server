@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Set, Union
 
+from soar_mcp_authorization import ALL_TOOLS, GATE_TOOLS, READ_ONLY_TOOLS
+
 logger = logging.getLogger(__name__)
 
 _CONFIG_FILENAME = "mcp.conf"
@@ -58,121 +60,6 @@ def normalise_base_url(raw: object) -> str:
         logger.warning("[MCP Config] Ignoring base_url with embedded credentials.")
         return ""
     return val
-
-# ── All known tool names ───────────────────────────────────────────────────────
-ALL_TOOLS: list[str] = [
-    # Read-only
-    "list_cases",
-    "get_case",
-    "search_cases",
-    "list_artifacts",
-    "get_artifact",
-    "list_case_notes",
-    "list_playbooks",
-    "get_playbook_run",
-    "list_action_runs",
-    "list_users",
-    "get_soar_info",
-    # Write (controlled)
-    "add_case_note",
-    "run_playbook",
-    "update_case_status",
-    "update_case_severity",
-    "update_case_owner",
-    "create_artifact",
-    # Playbook-Discovery & Build (v1.6.0+)
-    "list_apps",
-    "list_assets",
-    "get_action_schema",
-    "export_playbook",
-    "import_playbook",
-    "create_container",
-    "delete_container",
-    # COA Visual Editor tools (v1.6.3+)
-    "resolve_playbook_current_id",
-    "get_playbook_identity_map",
-    "get_playbook_coa_summary",
-    "list_playbook_nodes",
-    "list_playbook_edges",
-    "check_saved_generated_python_drift",
-    "check_datapath_selectability",
-    "diff_playbook_versions",
-    "verify_layout_only_change",
-    "validate_playbook_bundle",
-    "check_visual_editor_compat",
-    # Write tools (v1.6.3+)
-    "save_playbook_layout_only",
-    # Client config helper (v1.8.0+)
-    "generate_mcp_client_config",
-    # Diagnostics (v1.9.0+)
-    "diagnose_soar_mcp_environment",
-    # Capability detection (v1.10.0+)
-    "detect_soar_capabilities",
-    # Visual playbook pre-edit audit (v1.11.0+)
-    "audit_visual_playbook",
-    # Custom Function discovery — read-only (v1.13.0+, #155)
-    "list_custom_functions",
-    "get_custom_function",
-    "detect_custom_function_capabilities",
-    # Custom Function draft write (v1.14.0+, #159) — deliberately NOT in
-    # READ_ONLY_TOOLS: that is what makes them write tools (confirmation gate).
-    "create_custom_function_draft",
-    "update_custom_function_draft",
-    # Approval tool (v1.17.0+, SPEC-MCP Phase 3.4, MCP-W06): a GATE tool, see
-    # GATE_TOOLS below — neither read-only nor a write tool.
-    "approve_action",
-]
-
-READ_ONLY_TOOLS: frozenset[str] = frozenset(
-    [
-        "list_cases",
-        "get_case",
-        "search_cases",
-        "list_artifacts",
-        "get_artifact",
-        "list_case_notes",
-        "list_playbooks",
-        "get_playbook_run",
-        "list_action_runs",
-        "list_users",
-        "get_soar_info",
-        # Playbook-Discovery & Build read tools (v1.6.0+)
-        "list_apps",
-        "list_assets",
-        "get_action_schema",
-        "export_playbook",
-        # COA Visual Editor read tools (v1.6.3+)
-        "resolve_playbook_current_id",
-        "get_playbook_identity_map",
-        "get_playbook_coa_summary",
-        "list_playbook_nodes",
-        "list_playbook_edges",
-        "check_saved_generated_python_drift",
-        "check_datapath_selectability",
-        "diff_playbook_versions",
-        "verify_layout_only_change",
-        "validate_playbook_bundle",
-        "check_visual_editor_compat",
-        # Client config helper (v1.8.0+)
-        "generate_mcp_client_config",
-        # Diagnostics (v1.9.0+)
-        "diagnose_soar_mcp_environment",
-        # Capability detection (v1.10.0+)
-        "detect_soar_capabilities",
-        # Visual playbook pre-edit audit (v1.11.0+)
-        "audit_visual_playbook",
-        # Custom Function discovery — read-only (v1.13.0+, #155)
-        "list_custom_functions",
-        "get_custom_function",
-        "detect_custom_function_capabilities",
-    ]
-)
-
-# SPEC-MCP Phase 3.4 (MCP-W06): gate tools redeem policy approvals. They are
-# neither read-only (agents/brokers never see them) nor write tools (they are
-# not decided by the Policy Manager themselves). Off by default like write tools.
-GATE_TOOLS: frozenset[str] = frozenset(["approve_action"])
-
 
 @dataclass
 class McpServerConfig:
@@ -291,6 +178,8 @@ class McpServerConfig:
             "max_results": self.max_results,
             "max_items_per_case": self.max_items_per_case,
             "write_tools_enabled": self.write_tools_enabled,
+            "scoped_tokens_enabled": self.scoped_tokens_enabled,
+            "scoped_tokens_required": self.scoped_tokens_required,
             "agent_read_exceptions": sorted(self.agent_read_exceptions),
             "policy_mode": policy_effective_mode(self),
             "policy_service_url_configured": bool(self.policy_service_url),
@@ -437,22 +326,16 @@ class McpConfigLoader:
         """
         Load and parse mcp.conf, returning a McpServerConfig with resolved values.
 
-        Falls back to safe defaults for any missing or invalid values.
-        Never raises; always returns a valid config object.
+        Raise if configuration cannot be read. The handler must not silently
+        replace a restricted deployment with unrestricted default reads.
         """
         config = McpServerConfig()
         conf_path = self._find_config_file()
-
         if conf_path is None:
-            logger.warning("[MCP Config] Using all defaults (no config file found).")
-            return config
-
+            raise ValueError("Missing MCP configuration")
         parser = configparser.ConfigParser()
-        try:
-            parser.read(conf_path, encoding="utf-8")
-        except Exception as exc:
-            logger.error("[MCP Config] Failed to read %s: %s — using defaults.", conf_path, exc)
-            return config
+        with conf_path.open(encoding="utf-8") as fh:
+            parser.read_file(fh)
 
         # ── [server] ──────────────────────────────────────────────────────────
         config.timeout = self._get_float(parser, "server", "timeout", 60.0, min_val=1.0, max_val=300.0)
@@ -484,7 +367,9 @@ class McpConfigLoader:
         config.allowed_labels = [lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()] if raw_labels else []
 
         raw_sev = parser.get("safety", "min_severity", fallback="").strip().lower()
-        config.min_severity = raw_sev if raw_sev in _VALID_SEVERITIES else ""
+        if raw_sev not in _VALID_SEVERITIES:
+            raise ValueError("Invalid min_severity")
+        config.min_severity = raw_sev
         config.enable_test_harness = self._get_bool(parser, "safety", "enable_test_harness", False)
         config.require_confirmation = self._get_bool(parser, "safety", "require_confirmation", False)
         config.policy_enabled = self._get_bool(parser, "policy", "enabled", False)
@@ -532,6 +417,8 @@ class McpConfigLoader:
 
         # Apply asset-level overrides (written by the connector from asset config)
         config = self._apply_asset_overrides(config)
+        if config.scoped_tokens_required:
+            config.scoped_tokens_enabled = True
 
         return config
 
@@ -549,16 +436,22 @@ class McpConfigLoader:
         if not overrides_path.exists():
             return config
 
-        try:
-            with open(overrides_path, encoding="utf-8") as fh:
-                overrides = _json.load(fh)
-        except Exception as exc:
-            logger.warning("[MCP Config] Could not read asset_overrides.json: %s", exc)
-            return config
+        with open(overrides_path, encoding="utf-8") as fh:
+            overrides = _json.load(fh)
+
+        # An unchecked UI default must never weaken an existing file requirement.
+        for key in ("scoped_tokens_enabled", "scoped_tokens_required"):
+            value = overrides.get(key)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"Invalid asset setting {key}")
+            if value:
+                setattr(config, key, True)
 
         # Apply tool overrides
         tool_overrides = overrides.get("tools")
-        if isinstance(tool_overrides, dict):
+        if tool_overrides is not None:
+            if not isinstance(tool_overrides, dict) or any(type(v) is not bool for v in tool_overrides.values()):
+                raise ValueError("Invalid asset tool permissions")
             new_enabled: set[str] = set()
             for tool in ALL_TOOLS:
                 if tool in tool_overrides:
@@ -679,13 +572,14 @@ class McpConfigLoader:
 
     @staticmethod
     def _get_bool(parser: configparser.ConfigParser, section: str, key: str, default: bool) -> bool:
-        try:
-            raw = parser.get(section, key, fallback=None)
-            if raw is None:
-                return default
-            return raw.strip().lower() in ("true", "yes", "1", "on", "enabled")
-        except Exception:
+        raw = parser.get(section, key, fallback=None)
+        if raw is None:
             return default
+        if raw.strip().lower() in ("true", "yes", "1", "on", "enabled"):
+            return True
+        if raw.strip().lower() in ("false", "no", "0", "off", "disabled"):
+            return False
+        raise ValueError(f"Invalid boolean for {section}.{key}")
 
     @staticmethod
     def _get_float(

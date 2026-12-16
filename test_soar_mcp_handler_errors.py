@@ -37,9 +37,9 @@ class SoarMcpHandlerErrorsTest(unittest.TestCase):
             )
         self.assertTrue(result["isError"])
 
-    def test_handler_allows_disabled_layout_dry_run_preview_only(self):
+    def test_disabled_layout_denies_preview_and_write(self):
         self.assertNotIn("save_playbook_layout_only", self.cfg.enabled_tools)
-        with patch("soar_mcp_handler.call_tool", return_value='{"ok": true}'):
+        with patch("soar_mcp_handler.call_tool") as dispatch:
             result = self.handler._handle_tools_call(
                 {
                     "name": "save_playbook_layout_only",
@@ -49,7 +49,8 @@ class SoarMcpHandlerErrorsTest(unittest.TestCase):
                 self.cfg,
                 None,
             )
-        self.assertFalse(result["isError"])
+        self.assertTrue(result["isError"])
+        dispatch.assert_not_called()
 
         denied = self.handler._handle_tools_call(
             {

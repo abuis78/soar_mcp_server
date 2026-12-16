@@ -95,12 +95,12 @@ class CallToolPrincipalTest(unittest.TestCase):
         self.assertEqual(args[4], "alice")                 # actor_id derived
         self.assertEqual(args[5].token_id, "tok_x")        # principal passed through
 
-    def test_explicit_actor_id_wins_over_principal(self):
+    def test_verified_principal_wins_over_explicit_actor_id(self):
         with patch("soar_mcp_tools._policy_gate", return_value=None) as gate, \
                 patch.dict("soar_mcp_tools._TOOL_HANDLERS", {"add_case_note": lambda c, cfg, a: "ok"}):
             call_tool("add_case_note", {"case_id": 1, "note": "n"}, self.client, self.cfg, actor_id="bob",
                       principal=Principal.from_verification(_tv()))
-        self.assertEqual(gate.call_args.args[4], "bob")
+        self.assertEqual(gate.call_args.args[4], "alice")
 
     def test_legacy_principal_leaves_actor_id_none(self):
         with patch("soar_mcp_tools._policy_gate", return_value=None) as gate, \

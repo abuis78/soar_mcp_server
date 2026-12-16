@@ -8,7 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from soar_mcp_config import READ_ONLY_TOOLS, McpServerConfig
-from soar_mcp_tokens import TokenStore
+from soar_mcp_tokens import Principal, TokenStore
 from soar_mcp_tools import call_tool
 
 import policy.service_gate as _sg
@@ -158,7 +158,7 @@ class PolicyManagerDiagnosticsTest(unittest.TestCase):
 
     def _diag(self, cfg):
         out = call_tool("diagnose_soar_mcp_environment", {"output_format": "json"},
-                        _FakeClient(), cfg)
+                        _FakeClient(), cfg, principal=Principal(token_id="test", soar_user_id="alice"))
         return json.loads(out)
 
     def _service_cfg(self):

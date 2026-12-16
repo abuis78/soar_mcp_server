@@ -180,11 +180,11 @@ class DeleteContainerPortabilityTest(unittest.TestCase):
         self.assertFalse(client.deleted, out)
         self.assertIn("could not read it", out)
 
-    def test_get_failure_allows_delete_with_confirm(self):
+    def test_get_failure_refuses_delete_even_with_confirm(self):
         client = _FakeContainerClient(get_err="Connection error.")
         out = call_tool("delete_container", {"container_id": 3, "confirm": True},
                         client, _harness_cfg())
-        self.assertTrue(client.deleted, out)
+        self.assertFalse(client.deleted, out)
 
 
 if __name__ == "__main__":

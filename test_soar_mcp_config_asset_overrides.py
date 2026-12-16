@@ -44,6 +44,21 @@ class SoarMcpConfigAssetOverridesTest(unittest.TestCase):
                     json.dumps(overrides), encoding="utf-8")
             return McpConfigLoader(root).load()
 
+    def test_scoped_requirement_implies_verification_and_cannot_be_weakened(self):
+        cfg = self._load_with("[tokens]\n", {"scoped_tokens_required": True})
+        self.assertTrue(cfg.scoped_tokens_enabled and cfg.scoped_tokens_required)
+        cfg = self._load_with("[tokens]\nscoped_tokens_required = true\n",
+                              {"scoped_tokens_required": False, "scoped_tokens_enabled": False})
+        self.assertTrue(cfg.scoped_tokens_enabled and cfg.scoped_tokens_required)
+
+    def test_malformed_access_settings_are_rejected(self):
+        for text, overrides in (("[safety]\nmin_severity = typo", None),
+                                ("[tokens]\nscoped_tokens_required = typo", None),
+                                ("[server]", {"scoped_tokens_enabled": "false"}),
+                                ("[server]", {"tools": {"run_playbook": "false"}})):
+            with self.subTest(text=text, overrides=overrides), self.assertRaises(ValueError):
+                self._load_with(text, overrides)
+
     def test_policy_enabled_override_true_beats_mcp_conf_false(self):
         cfg = self._load_with("[policy]\nenabled = false\n", {"policy_enabled": True})
         self.assertTrue(cfg.policy_enabled)   # UI checkbox wins (#144)

@@ -360,7 +360,18 @@ its label matches `test_container_label` **or** its name starts with
 
 ### Asset-Based Configuration (Recommended)
 
-All configuration is managed from **SOAR UI → Apps → SOAR MCP Server → Asset Settings**. Changes take effect after **Test Connectivity** — no app restart, no SSH, no file edits.
+Manage the asset under **SOAR UI → Apps → SOAR MCP Server → Asset Settings**. Run **Test Connectivity** after saving changes and check the effective configuration. File-only restrictions are listed below.
+
+### Authorization checks
+
+[The permission registry](soar_mcp_authorization.py) classifies each tool by operation and resource. Discovery, ordinary calls and held actions use the same tool permissions. Missing rules and disabled tools are denied, including disabled layout previews. Keep SOAR role and tenant restrictions in place. The app's scope filters supplement SOAR permissions.
+
+- **Case scope.** Case lists filter individual records. Case notes, artifacts and action history require an authorized parent when label or severity restrictions apply. Artifact and playbook run details use the parent returned by SOAR. An unavailable, ambiguous or unauthorized parent blocks the request. Existing case writes check scope before policy evaluation. New test containers must satisfy the configured restrictions.
+- **Write inputs.** Send positive integer case and playbook IDs and JSON booleans. Artifact creation cannot implicitly run automation. Use an explicitly authorized playbook. Deletion requires a readable, in-scope target even with `confirm=true`.
+- **Token settings.** A true scoped-token setting in either the asset or the selected `mcp.conf` takes effect. Requiring scoped tokens also enables verification. Test a scoped client before requiring scoped tokens and verify a legacy credential is refused afterward. Workers reread the token store under an exclusive file lock. This assumes one shared local filesystem with working POSIX locks. Revocation applies to subsequent requests.
+- **Approvals.** Only scoped humans can submit local approvals. A changed approval threshold requires a fresh request. In service mode, every reviewer using `approve_action` needs permission for both the gate and the held write. Direct redemption requires the original requester identity and principal type. Repeated calls must pass current scope checks. When confirmation is enabled, finish it before redeeming a single-use grant by re-call. Completing `approve_action` still counts as confirmation.
+
+The app uses one set of asset overrides and local stores per installation. Separate asset URLs do not isolate tenants. Test against disposable cases with permitted and forbidden labels, a revoked token and an approver whose allow-list excludes the held tool before deploying.
 
 **Configuration Fields:**
 
@@ -387,6 +398,8 @@ All configuration is managed from **SOAR UI → Apps → SOAR MCP Server → Ass
 | Key (section) | Purpose |
 |---|---|
 | `[server] base_url` / `soar_base_url` | Static trusted SOAR base URL — a persistent alternative to the asset **Base URL** (survives reinstalls); credentials in the URL are rejected |
+| `[safety] allowed_labels` | Comma-separated case labels. Empty allows any label. |
+| `[safety] min_severity` | Minimum case severity, one of `informational`, `low`, `medium` or `high`. Empty allows any severity. |
 | `[safety] require_confirmation` | Two-step commit for **all** write tools (confirm_token + preview → execute); persistent, single-use, TTL |
 | `[safety] test_container_label` | Default/allowed test-container label (default `test`; set to a label your instance has, e.g. `events`) |
 | `[safety] test_container_name_prefix` | Name prefix that marks a container as suite-owned/safe-to-delete (default `mcp_`) |

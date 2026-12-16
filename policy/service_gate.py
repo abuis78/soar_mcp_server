@@ -38,6 +38,7 @@ from policy.client import (PolicyClient, PolicyClientError, PolicyDecision, appr
                            build_policy_client)
 from policy.held_actions import HeldAction, HeldActionStore
 from policy.observations import get_observation_store
+from soar_mcp_authorization import check_write_scope, tool_denial, write_case_id
 
 logger = logging.getLogger("soar_mcp.policy")
 
@@ -245,7 +246,7 @@ def decide_write_tool(
 
     if args.get("freigabe_id"):
         # Phase 3.3 (OQ-11 compatibility path): the re-call redeems a held action.
-        return redeem_held_action(tool_name, args, config, principal, args["freigabe_id"])
+        return redeem_held_action(tool_name, args, client, config, principal, args["freigabe_id"])
 
     is_agent = bool(getattr(principal, "is_agent", False))
     agent_ctx, code = validate_agent_context(args.get("agent_context"), required=is_agent)
@@ -282,7 +283,7 @@ def decide_write_tool(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[soar_mcp.policy] service playbook lookup failed pid=%s: %s", pid, exc)
     asset_values: list = []
-    case_id = args.get("case_id", args.get("container_id"))
+    case_id = write_case_id(tool_name, args)
     if collect_values is not None and isinstance(case_id, int) and not isinstance(case_id, bool) and case_id > 0:
         try:
             asset_values = list(collect_values(client, config, case_id) or [])
@@ -407,7 +408,8 @@ _FINAL_APPROVAL_STATES: frozenset[str] = frozenset({"rejected", "expired", "cons
 _FINAL_CONSUME_CODES: frozenset[str] = frozenset({"CONSUMED", "EXPIRED", "UNKNOWN_APPROVAL", "ACTION_CHANGED"})
 
 
-def redeem_held_action(tool_name: str, args: dict, config: Any, principal: Any, freigabe_id: Any) -> Optional[str]:
+def redeem_held_action(tool_name: str, args: dict, client: Any, config: Any, principal: Any,
+                       freigabe_id: Any) -> Optional[str]:
     """Re-call with ``freigabe_id`` (MCP-W06, OQ-11, AC-05): execute the held
     action only after the Policy Manager reports it approved AND ``consume``
     answers ``gueltig``. Returns None to proceed or the ⛔ / ⏸ message. Never
@@ -436,6 +438,9 @@ def redeem_held_action(tool_name: str, args: dict, config: Any, principal: Any, 
                     approval_ref(fid), tool_name, ident)
         return (f"⛔ No held action for freigabe_id={fid}: unknown, expired or already redeemed on this SOAR "
                 f"host. Request the action again (call {tool_name} without freigabe_id). Nothing was executed.")
+    if (not held.initiator or held.initiator != principal_identity(principal)
+            or held.principal_type != getattr(principal, "principal_type", None)):
+        return "⛔ Only the original requester can redeem this action by re-calling the tool."
     if held.tool != tool_name or held.args != _action_args(args):
         logger.info("[soar_mcp.policy] service redeem refused=ACTION_CHANGED freigabe_ref=%s tool=%s held_tool=%s %s",
                     approval_ref(fid), tool_name, held.tool, ident)
@@ -461,6 +466,9 @@ def redeem_held_action(tool_name: str, args: dict, config: Any, principal: Any, 
             return (f"⛔ Blocked by policy: approval {status.status}"
                     + (f" ({status.code})" if status.code else "")
                     + f" for freigabe_id={fid}. Request the action again. Nothing was executed.")
+        denial = _held_denial(held, client, config, principal)
+        if denial:
+            return denial
         result = pm.consume(fid, held.request)
     except PolicyClientError as exc:
         logger.error("[soar_mcp.policy] service unavailable on redeem freigabe_ref=%s tool=%s %s kind=%s: %s",
@@ -483,6 +491,13 @@ def redeem_held_action(tool_name: str, args: dict, config: Any, principal: Any, 
     logger.info("[soar_mcp.policy] service redeemed freigabe_ref=%s entscheidung_id=%s gate=%s tool=%s "
                 "initiator=%s %s", approval_ref(fid), held.entscheidung_id, held.gate, tool_name, held.initiator or "-", ident)
     return None
+
+
+def _held_denial(held: HeldAction, client: Any, config: Any, principal: Any) -> Optional[str]:
+    denied = tool_denial(held.tool, config, principal)
+    if denied:
+        return "⛔ " + denied.message
+    return check_write_scope(held.tool, held.args, client, config)
 
 
 def approve_action(
@@ -547,6 +562,11 @@ def approve_action(
         return (f"⛔ No held action for freigabe_id={fid} on this SOAR host: unknown, expired or already "
                 "redeemed. The requester must request the action again. Nothing was executed.")
 
+    # Completing this approval executes the held write with the approver's credentials.
+    # Reject unauthorized approvals before they count, including intermediate approvals.
+    denial = _held_denial(held, client, config, principal)
+    if denial:
+        return denial
     try:
         status = pm.approve(fid, approver)
     except PolicyClientError as exc:
@@ -587,12 +607,10 @@ def approve_action(
         return (f"⛔ Blocked by policy: approval {status.status} for {head}. The requester must request the "
                 "action again. Nothing was executed.")
 
-    # Fully approved: the held tool must still be enabled; nothing is consumed before that check.
-    enabled = getattr(config, "enabled_tools", None)
-    if enabled is not None and held.tool not in enabled:
-        return (f"⛔ Approved, but tool '{held.tool}' is disabled in the asset configuration, so {head} "
-                "cannot execute. Enable it, run Test Connectivity and call approve_action again. "
-                "Nothing was executed; the approval is untouched.")
+    # Policy Manager may have taken time to respond. Recheck before consuming.
+    denial = _held_denial(held, client, config, principal)
+    if denial:
+        return denial
     try:
         result = pm.consume(fid, held.request)
     except PolicyClientError as exc:
