@@ -55,7 +55,7 @@ class AgentReadGateListTest(unittest.TestCase):
 
     def test_human_unchanged(self):
         cfg = _cfg(["get_soar_info"])
-        self.assertEqual(_names(cfg, _tv("mensch")), _names(cfg, None))
+        self.assertEqual(_names(cfg, _tv("mensch")), _names(cfg, None) | {"approve_action"})
         self.assertTrue(READ_ONLY_TOOLS <= _names(cfg, _tv("mensch")))
 
     def test_broker_sees_read_tools_only(self):
@@ -90,9 +90,9 @@ class AgentReadGateListTest(unittest.TestCase):
         self.assertFalse(res.get("isError"))
         ct.assert_called_once()
 
-    def test_legacy_token_unchanged(self):
+    def test_legacy_token_cannot_approve(self):
         cfg = _cfg()
-        expected = (set(ALL_TOOLS) - SoarMcpRestHandler._HIDDEN_FROM_LIST)
+        expected = (set(ALL_TOOLS) - SoarMcpRestHandler._HIDDEN_FROM_LIST - {"approve_action"})
         self.assertEqual(_names(cfg, None), expected)
 
     def test_hidden_from_list_still_applies_for_agent(self):
@@ -100,7 +100,11 @@ class AgentReadGateListTest(unittest.TestCase):
         self.assertNotIn("save_playbook_layout_only", names)
 
     def test_helper_truth_table(self):
-        h = SoarMcpRestHandler._agent_read_blocked
+        from soar_mcp_authorization import tool_denial
+
+        def h(name, cfg, tv):
+            return tool_denial(name, cfg, tv) is not None
+
         cfg = _cfg(["get_soar_info"])
         self.assertTrue(h("get_case", cfg, _tv("agent", "a1")))
         self.assertFalse(h("get_soar_info", cfg, _tv("agent", "a1")))   # exception

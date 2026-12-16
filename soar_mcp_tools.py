@@ -33,9 +33,11 @@ from typing import Any, Optional
 
 import requests
 
-from soar_mcp_authorization import case_in_scope, check_case_scope, check_child_scope, check_write_scope
+from soar_mcp_authorization import (
+    PERMISSIONS, WRITE_TOOLS as _WRITE_TOOLS, case_in_scope, check_case_scope, check_child_scope,
+    check_write_scope, scoped_human, tool_denial,
+)
 from soar_mcp_config import (
-    GATE_TOOLS,
     POLICY_MODE_INVALID,
     POLICY_MODE_SERVICE,
     READ_ONLY_TOOLS,
@@ -1322,9 +1324,6 @@ def tool_list_artifacts(client: SoarApiClient, config: McpServerConfig, args: di
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = check_case_scope(client, config, case_id)
-    if scope_err:
-        return scope_err
     art_type = args.get("artifact_type", "")
     limit = config.max_items_per_case
 
@@ -1391,9 +1390,6 @@ def tool_list_case_notes(client: SoarApiClient, config: McpServerConfig, args: d
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = check_case_scope(client, config, case_id)
-    if scope_err:
-        return scope_err
 
     data, err = client.get("note", params={"_filter_container_id": case_id, "page_size": config.max_items_per_case})
     if err:
@@ -1525,9 +1521,6 @@ def tool_list_action_runs(client: SoarApiClient, config: McpServerConfig, args: 
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = check_case_scope(client, config, case_id)
-    if scope_err:
-        return scope_err
     limit = min(int(args.get("limit") or 20), config.max_results)
 
     data, err = client.get(
@@ -5070,8 +5063,7 @@ _TOOL_HANDLERS = {
     "list_custom_functions": tool_list_custom_functions,
     "get_custom_function": tool_get_custom_function,
     "detect_custom_function_capabilities": tool_detect_custom_function_capabilities,
-    # Custom Function draft write (#159) — NOT in READ_ONLY_TOOLS, so _WRITE_TOOLS
-    # picks them up automatically and the #50 confirmation gate applies.
+    # Custom Function draft writes (#159).
     "create_custom_function_draft": tool_create_custom_function_draft,
     "update_custom_function_draft": tool_update_custom_function_draft,
     # Capability detection (v1.10.0+)
@@ -5079,12 +5071,6 @@ _TOOL_HANDLERS = {
     # Visual playbook pre-edit audit (v1.11.0+)
     "audit_visual_playbook": tool_audit_visual_playbook,
 }
-
-
-# ── Write-tool confirmation gate (issue #50) ──────────────────────────────────
-# Write tools are those with a handler that are not read-only.
-# Gate tools (approve_action) are neither read nor write tools (SPEC-MCP Phase 3.4).
-_WRITE_TOOLS: frozenset[str] = frozenset(_TOOL_HANDLERS) - READ_ONLY_TOOLS - GATE_TOOLS
 
 
 # ── Agent context on every write tool (SPEC-MCP MCP-W07, concept OQ-12) ──────
@@ -5473,6 +5459,8 @@ def _policy_gate(
                 json.dumps(decision.to_dict(), default=str))
 
     if decision.gate == Gate.ALLOW:
+        if arguments.get("approval_token") or arguments.get("freigabe_id"):
+            return "⛔ Policy changed. Request the action again without the stale approval."
         return None
     if decision.gate == Gate.DENY:
         return f"⛔ Blocked by policy (DENY): {decision.reason}"
@@ -5481,14 +5469,14 @@ def _policy_gate(
     needed = decision.needed_approvers
     # freigabe_id is accepted as an alias of approval_token (SPEC-MCP Phase 3.3,
     # concept step 3.2): same store, same semantics, nothing else changes.
-    key_args = {k: v for k, v in arguments.items() if k not in ("approval_token", "freigabe_id")}
+    key_args = {k: v for k, v in arguments.items() if k not in ("approval_token", "freigabe_id", "confirm_token")}
     provided = arguments.get("approval_token") or arguments.get("freigabe_id")
     head = (f"  Playbook: {name or pid} | Category: {category or 'unknown'} | "
             f"Gate: {decision.gate.name}\n")
 
     # The approver identity is the scoped-token soar_user_id. Without a scoped
     # token there is no accountable approver -> fail-safe HOLD (never executes).
-    if not actor_id:
+    if not actor_id or principal is None or principal.legacy:
         return (
             f"⏸ Approval required by policy — {needed} distinct approver(s).\n" + head +
             "  This SOAR MCP token is not a scoped token, so no accountable approver "
@@ -5510,7 +5498,9 @@ def _policy_gate(
             "The token is valid for 10 minutes and only for these exact arguments."
         )
 
-    res = store.submit(str(provided), "run_playbook", key_args, actor_id)
+    if not scoped_human(principal):
+        return "⛔ Only scoped human analysts can approve a held playbook."
+    res = store.submit(str(provided), "run_playbook", key_args, actor_id, current_needed=needed)
     logger.info("[soar_mcp.policy] approval status=%s have=%d need=%d approver=%s pid=%s",
                 res.status, res.have, res.need, actor_id, pid)
     if res.approved:
@@ -5543,15 +5533,17 @@ def call_tool(
     actor_id is the scoped-token soar_user_id of the caller (None for legacy
     full tokens); the policy layer uses it as the accountable approver identity.
     principal (SPEC-MCP MCP-W04) is the full caller identity (type, token_id,
-    agent_id) for the Policy Manager adapter. When principal is given and
-    actor_id is not, actor_id is derived from it; existing callers that pass
-    only actor_id keep working unchanged.
+    agent_id) for the Policy Manager adapter. The verified principal takes precedence over actor_id.
+    A caller without a principal cannot approve.
 
     Returns a text string as the MCP content response.
     Never raises; errors are returned as text.
     """
-    if actor_id is None and principal is not None:
+    if principal is not None:
         actor_id = principal.actor_id
+    denial = tool_denial(tool_name, config, principal)
+    if denial:
+        return "⛔ " + denial.message
     handler = _TOOL_HANDLERS.get(tool_name)
     if handler is None:
         return f"Unknown tool: '{tool_name}'"
@@ -5564,6 +5556,12 @@ def call_tool(
         return _approve_action(arguments, client, config, principal,
                                dispatch=lambda held_tool, held_args: _TOOL_HANDLERS[held_tool](client, config, held_args))
 
+    # Case collections and record-derived parents are checked on the returned
+    # data. Caller-supplied case IDs must pass before any child request.
+    if tool_name in READ_ONLY_TOOLS and PERMISSIONS[tool_name].resource == "case_id":
+        denied = check_case_scope(client, config, arguments.get("case_id"))
+        if denied:
+            return denied
     if tool_name in _WRITE_TOOLS:
         mode = policy_effective_mode(config)
         if mode == POLICY_MODE_INVALID:
@@ -5590,19 +5588,39 @@ def call_tool(
     #   policy_mode "service" -> Policy Manager decides EVERY write tool (MCP-W01)
     #   anything else         -> invalid: every write tool refused (fail-closed)
     # Read tools never pass through a gate.
+    # Grants are single-use. On redemption, finish any required confirmation
+    # before the approval is consumed. Ordinary calls still see policy first.
+    redeeming = False
     if tool_name in _WRITE_TOOLS:
+        redeeming = (bool(arguments.get("freigabe_id")) if mode == POLICY_MODE_SERVICE else
+                     tool_name == "run_playbook" and config.policy_enabled and
+                     bool(arguments.get("approval_token") or arguments.get("freigabe_id")))
+        if redeeming:
+            preview = _maybe_require_confirmation(tool_name, arguments, config)
+            if preview:
+                return preview
         if mode == POLICY_MODE_SERVICE:
             from policy.service_gate import decide_write_tool
             policy_msg = decide_write_tool(tool_name, arguments, client, config, principal,
                                            collect_values=_collect_case_artifact_values,
                                            start_approval=_start_approval_playbook)
         else:
-            policy_msg = _policy_gate(tool_name, arguments, client, config, actor_id, principal)
+            try:
+                policy_msg = _policy_gate(tool_name, arguments, client, config, actor_id, principal)
+            except (OSError, ImportError):
+                logger.error("[soar_mcp.policy] Approval storage or locking failed")
+                return "⛔ Unable to save approval state. Nothing was executed."
         if policy_msg is not None:
             return policy_msg
-    gate = _maybe_require_confirmation(tool_name, arguments, config)
-    if gate is not None:
-        return gate
+        if mode == POLICY_MODE_SERVICE or (config.policy_enabled and tool_name == "run_playbook"):
+            # The case may have changed during a policy round trip.
+            denied = check_write_scope(tool_name, arguments, client, config)
+            if denied:
+                return denied
+    if not redeeming:
+        gate = _maybe_require_confirmation(tool_name, arguments, config)
+        if gate is not None:
+            return gate
     try:
         result = handler(client, config, arguments)
         if config.log_tool_calls:

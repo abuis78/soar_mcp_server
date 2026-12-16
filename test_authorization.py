@@ -101,3 +101,78 @@ class AuthorizationTests(unittest.TestCase):
             self.assertTrue(self.invoke("create_artifact", **args)["isError"])
         self.assertTrue(self.invoke("delete_container", container_id=7, confirm="false")["isError"])
         self.assertEqual(self.client.mock_calls, [])
+
+    def test_registry_matches_schemas_and_handlers_and_rejects_missing_rules(self):
+        from soar_mcp_authorization import PERMISSIONS, tool_denial
+        from soar_mcp_tools import TOOL_SCHEMAS, _TOOL_HANDLERS
+        self.assertEqual(set(PERMISSIONS), set(TOOL_SCHEMAS))
+        self.assertEqual(set(PERMISSIONS), set(_TOOL_HANDLERS))
+        self.cfg.enabled_tools.add("unregistered")
+        self.assertIsNotNone(tool_denial("unregistered", self.cfg, None))
+
+    def test_direct_dispatch_cannot_bypass_asset_or_token(self):
+        from soar_mcp_tokens import Principal
+        from soar_mcp_tools import call_tool
+        self.cfg.enabled_tools.remove("get_case")
+        for name in ("get_case", "list_artifacts"):
+            out = call_tool(name, {"case_id": 7}, self.client, self.cfg,
+                            principal=Principal(allowed_tools=frozenset({"get_case"})))
+            self.assertTrue(out.startswith("⛔"))
+        self.assertEqual(self.client.mock_calls, [])
+
+
+class ScopedTokenIntegrationTests(unittest.TestCase):
+    def test_asset_to_handler_authentication_and_revocation(self):
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from soar_mcp_config import McpConfigLoader
+        from soar_mcp_tokens import TokenStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "default").mkdir()
+            (root / "default/mcp.conf").write_text("[server]\nbase_url = https://soar.invalid\n")
+            with patch.dict(sys.modules, {
+                "phantom": Mock(), "phantom.app": Mock(),
+                "phantom.base_connector": SimpleNamespace(BaseConnector=object),
+                "phantom.action_result": Mock(),
+            }):
+                import soar_mcp_connector as connector
+            asset = connector.SoarMcpConnector()
+            asset._asset_name = "test"
+            asset.debug_print = Mock()
+            with patch.object(connector, "__file__", str(root / "connector.py")), patch.object(connector, "get_config"):
+                asset._write_asset_overrides({"scoped_tokens_enabled": True, "scoped_tokens_required": True})
+
+            cfg = McpConfigLoader(root).load()
+            self.assertTrue(cfg.scoped_tokens_required)
+            self.assertTrue(cfg.scoped_tokens_enabled)
+            path = root / "local/mcp_tokens.json"
+            admin, worker = TokenStore(path), TokenStore(path)
+            token = admin.mint(label="test", soar_user_id="user", soar_call_token="dummy", allowed_tools=["get_case"])
+
+            def request(value):
+                return SoarMcpRestHandler(SimpleNamespace(
+                    method="POST", META={"HTTP_PH_AUTH_TOKEN": value},
+                    body=json.dumps({"jsonrpc": "2.0", "method": "tools/list", "id": 1}).encode()))
+
+            with patch("soar_mcp_handler.get_config", return_value=cfg), patch.object(TokenStore, "default", return_value=worker):
+                self.assertIn("error", request("legacy"))
+                self.assertIn("error", request("soarmcp_unknown"))
+                tools = request(token.raw_token)["result"]["tools"]
+                self.assertEqual([item["name"] for item in tools], ["get_case"])
+                self.assertTrue(admin.revoke(token.id))
+                self.assertIn("error", request(token.raw_token))
+                cfg.scoped_tokens_required = False
+                with patch.object(worker, "verify", side_effect=OSError("store unavailable")):
+                    self.assertIn("error", request(token.raw_token))
+
+    def test_invalid_config_does_not_restore_default_reads(self):
+        from unittest.mock import patch
+        with patch("soar_mcp_handler.get_config", side_effect=ValueError("invalid config")):
+            self.assertIn("error", SoarMcpRestHandler())

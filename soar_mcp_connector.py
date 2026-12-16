@@ -12,6 +12,7 @@ Copyright 2026 Andreas Buis
 import json
 import os
 import sys
+import tempfile
 
 import phantom.app as phantom
 from phantom.base_connector import BaseConnector
@@ -193,8 +194,7 @@ class SoarMcpConnector(BaseConnector):
         ssl_verify = bool(ssl_val) if ssl_val is not None else None
 
         # Build the correct MCP endpoint URL (base_url is from asset config for
-        # test connectivity; the real base_url is also detected by the handler
-        # from the incoming request and will overwrite this on first MCP call).
+        # test connectivity or the system base URL).
         mcp_endpoint = ""
         if self._base_url and self._asset_name:
             mcp_endpoint = build_mcp_endpoint(self._base_url, self._asset_name)
@@ -205,6 +205,8 @@ class SoarMcpConnector(BaseConnector):
         # or rendered into a widget. Config-builder widgets show a placeholder.
         overrides = {
             "tools": tool_overrides,
+            "scoped_tokens_enabled": asset_cfg.get("scoped_tokens_enabled"),
+            "scoped_tokens_required": asset_cfg.get("scoped_tokens_required"),
             "ai_instructions": ai_instructions,
             "enable_test_harness": enable_test_harness,
             "policy_enabled": policy_enabled,
@@ -228,14 +230,15 @@ class SoarMcpConnector(BaseConnector):
         try:
             os.makedirs(local_dir, exist_ok=True)
             overrides_path = os.path.join(local_dir, "asset_overrides.json")
-            with open(overrides_path, "w", encoding="utf-8") as fh:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=local_dir, delete=False) as fh:
                 json.dump(overrides, fh, indent=2)
+            os.replace(fh.name, overrides_path)
             self.debug_print(
                 f"[MCP] Asset overrides written: "
                 f"{sum(1 for v in tool_overrides.values() if v)} tools enabled"
             )
         except Exception as exc:
-            self.debug_print(f"[MCP] Warning: could not write asset_overrides.json: {exc}")
+            raise RuntimeError("Could not save MCP asset permissions") from exc
 
         # Invalidate the config cache so this process also sees the new values
         get_config(reload=True)

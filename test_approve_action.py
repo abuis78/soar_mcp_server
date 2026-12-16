@@ -119,7 +119,26 @@ class ApproveActionFlowTest(_Base):
         self.assertIn("disabled", out)
         self.assertNotIn("consume", [c[0] for c in self.stub.calls])
         self.assertIsNotNone(self.held.get(fid))
-        self.assertEqual(self.stub.approvals[fid]["status"], "approved")  # retry possible after enabling
+        self.assertEqual(self.stub.approvals[fid]["status"], "pending")
+
+    def test_approval_only_token_does_not_inherit_the_held_write(self):
+        fid = self.hold(noetig=1)
+        bob = Principal(soar_user_id="bob", token_id="b", allowed_tools=frozenset({"approve_action"}))
+        self.assertIn("allow-list", self.approve("bob", principal=bob))
+        self.assertEqual(self.stub.calls, [])
+        self.assertIsNotNone(self.held.get(fid))
+        self.assertEqual(self.executed, [])
+
+    def test_scope_is_checked_again_before_consume(self):
+        fid = self.hold(noetig=1)
+        self.cfg.allowed_labels = ["public"]
+        with patch.object(self.client, "get", side_effect=[
+                ({"id": 5, "label": "public"}, None), ({"id": 5, "label": "private"}, None)]):
+            out = self.approve("bob")
+        self.assertIn("scope", out)
+        self.assertEqual([c[0] for c in self.stub.calls], ["approve"])
+        self.assertIsNotNone(self.held.get(fid))
+        self.assertEqual(self.executed, [])
 
     def test_consume_refused_never_executes(self):
         self.hold(noetig=1)
@@ -208,7 +227,7 @@ class ApproveActionCatalogTest(unittest.TestCase):
         return {t["name"] for t in h._handle_tools_list(cfg, tv)["tools"]}
 
     def test_hidden_from_agent_and_broker_visible_to_humans(self):
-        self.assertIn("approve_action", self._names(None))
+        self.assertNotIn("approve_action", self._names(None))
         self.assertIn("approve_action", self._names(_tv("mensch")))
         self.assertNotIn("approve_action", self._names(_tv("agent", "a1")))
         self.assertNotIn("approve_action", self._names(_tv("broker")))

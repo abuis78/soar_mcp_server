@@ -50,6 +50,16 @@ class TokenStoreTest(unittest.TestCase):
         self.assertFalse(v.valid)
         self.assertEqual(v.reason, "revoked")
 
+    def test_stale_worker_cannot_restore_revoked_token(self):
+        other = TokenStore(self.store_path)
+        minted = self.store.mint(label="test", soar_user_id="alice", soar_call_token="dummy")
+        self.assertTrue(other.verify(minted.raw_token).valid)
+        self.assertTrue(self.store.revoke(minted.id))
+        self.assertEqual(other.verify(minted.raw_token).reason, "revoked")
+        other.mint(label="second", soar_user_id="bob", soar_call_token="dummy")
+        self.assertEqual(TokenStore(self.store_path).verify(minted.raw_token).reason, "revoked")
+        self.assertEqual([t.soar_user_id for t in self.store.list()], ["bob"])
+
     def test_expired_token_rejected(self):
         m = self.store.mint(label="carol", soar_user_id="carol",
                             soar_call_token="ph_carol", lifetime_days=1)
@@ -58,7 +68,6 @@ class TokenStoreTest(unittest.TestCase):
             if e["id"] == m.id:
                 e["expires_at"] = int(time.time()) - 10
         self.store._save(state)
-        self.store._state = None
         v = self.store.verify(m.raw_token)
         self.assertFalse(v.valid)
         self.assertEqual(v.reason, "expired")

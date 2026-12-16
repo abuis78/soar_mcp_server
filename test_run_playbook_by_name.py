@@ -33,6 +33,7 @@ class _FakeClient:
 
 def _cfg(policy=False):
     c = McpServerConfig()
+    c.enabled_tools.add("run_playbook")
     c.policy_enabled = policy
     c.advisory_disclaimer = False
     return c

@@ -33,7 +33,8 @@ _app_dir = os.path.dirname(os.path.abspath(__file__))
 if _app_dir not in sys.path:
     sys.path.insert(0, _app_dir)
 
-from soar_mcp_config import GATE_TOOLS, READ_ONLY_TOOLS, McpServerConfig, get_config
+from soar_mcp_authorization import READ_ONLY_TOOLS, tool_denial
+from soar_mcp_config import McpServerConfig, get_config
 from soar_mcp_tools import TOOL_SCHEMAS, SoarApiClient, call_tool
 from soar_mcp_utils import redact_nested
 
@@ -127,7 +128,8 @@ class SoarMcpRestHandler(dict):
         try:
             config = get_config(reload=True)
         except Exception:
-            config = McpServerConfig()
+            logger.error("[SOAR MCP] Cannot load MCP authorization settings")
+            return self._error(None, _JSONRPC_INTERNAL_ERROR, "MCP configuration unavailable.")
 
         # Extract HTTP method
         method = getattr(request, "method", "POST").upper() if request else "POST"
@@ -152,11 +154,6 @@ class SoarMcpRestHandler(dict):
 
         # Extract base URL from request for API callbacks
         soar_base = self._extract_base_url(request, config)
-
-        # Persist asset name for widget
-        asset_name = path_args[0] if path_args else ""
-        if asset_name and soar_base:
-            self._persist_endpoint(soar_base, asset_name)
 
         # Handle GET (SSE endpoint — return minimal SSE compatible response)
         if method == "GET":
@@ -205,7 +202,9 @@ class SoarMcpRestHandler(dict):
         # access is further restricted to the scoped allow-list.
         token_verification = None
         soar_call_token = auth_token
-        if TokenStore is not None and config.scoped_tokens_enabled:
+        if config.scoped_tokens_enabled:
+            if TokenStore is None:
+                return self._error(rpc_id, -32000, "Scoped token verification unavailable.")
             try:
                 store = TokenStore.default()
                 token_verification = store.verify(
@@ -214,7 +213,7 @@ class SoarMcpRestHandler(dict):
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[SOAR MCP] Token store error: %s", exc)
-                token_verification = None
+                return self._error(rpc_id, -32000, "Scoped token verification unavailable.")
 
             if token_verification is not None:
                 if not token_verification.valid:
@@ -330,37 +329,8 @@ class SoarMcpRestHandler(dict):
     # (issue #65). save_playbook_layout_only can only preview (dry_run); its
     # actual write path is blocked until the COA write endpoint is live-verified
     # (see VERIFICATION.md). Hidden from discovery; a direct dry_run call is
-    # still honoured by _handle_tools_call for anyone who already knows the name.
+    # still requires explicit enablement and the usual token permissions.
     _HIDDEN_FROM_LIST = frozenset({"save_playbook_layout_only"})
-
-    @staticmethod
-    def _agent_read_blocked(tool_name: str, config: McpServerConfig,
-                            token_verification=None) -> bool:
-        """SPEC-MCP MCP-L01/L02: an 'agent' principal gets no direct read tools.
-
-        True when the caller is an agent-principal scoped token AND tool_name is
-        a read-only tool that is not on the admin-justified exception list
-        (config.agent_read_exceptions). Single source of truth for tools/list
-        (hide) and tools/call (reject) so the two can never disagree. Humans,
-        brokers and the legacy full-token path are never blocked here.
-        """
-        if token_verification is None:
-            return False
-        if getattr(token_verification, "principal_type", "mensch") != "agent":
-            return False
-        if tool_name not in READ_ONLY_TOOLS:
-            return False
-        return tool_name not in set(getattr(config, "agent_read_exceptions", []) or [])
-
-    @staticmethod
-    def _broker_write_blocked(tool_name: str, token_verification=None) -> bool:
-        """SPEC-MCP MCP-L05 / AC-07 / concept OQ-14 (Phase 4.1): a broker token
-        reads only. Every tool outside READ_ONLY_TOOLS (write and approval
-        tools) is hidden from tools/list and refused on tools/call, even when
-        allowed_tools names it. One predicate for both, so hidden == refused."""
-        if token_verification is None or tool_name in READ_ONLY_TOOLS:
-            return False
-        return getattr(token_verification, "principal_type", "mensch") == "broker"
 
     @staticmethod
     def _is_broker(token_verification=None) -> bool:
@@ -399,31 +369,13 @@ class SoarMcpRestHandler(dict):
         logger.info("[SOAR MCP] broker limit %s capped to max_results=%s", limit, cap)
         return capped
 
-    @staticmethod
-    def _human_only_blocked(tool_name: str, token_verification=None) -> bool:
-        """SPEC-MCP MCP-W06 (Phase 3.4): gate tools (approve_action) are for
-        humans. Agent and broker tokens neither see nor call them; one predicate
-        for tools/list and tools/call. Humans and the legacy full token see the
-        tool (the legacy call is refused inside the tool: no approver identity)."""
-        if tool_name not in GATE_TOOLS or token_verification is None:
-            return False
-        return getattr(token_verification, "principal_type", "mensch") in ("agent", "broker")
-
     def _handle_tools_list(self, config: McpServerConfig,
                            token_verification=None) -> dict:
-        # Scoped token allow-list intersects with asset-config enabled tools.
-        allowed = set(config.enabled_tools)
-        if token_verification is not None and token_verification.allowed_tools is not None:
-            allowed &= set(token_verification.allowed_tools)
-
         tools = [
             {"name": name, "description": schema["description"],
              "inputSchema": schema["inputSchema"]}
             for name, schema in TOOL_SCHEMAS.items()
-            if name in allowed and name not in self._HIDDEN_FROM_LIST
-            and not self._agent_read_blocked(name, config, token_verification)
-            and not self._human_only_blocked(name, token_verification)
-            and not self._broker_write_blocked(name, token_verification)
+            if name not in self._HIDDEN_FROM_LIST and tool_denial(name, config, token_verification) is None
         ]
         logger.info("[SOAR MCP] tools/list → %d tools", len(tools))
         return {"tools": tools}
@@ -438,58 +390,15 @@ class SoarMcpRestHandler(dict):
             # Return -32602 Invalid Params (not -32603 Internal Server Error) (fix #12)
             raise _InvalidParamsError("tools/call requires a non-empty 'name' parameter")
 
-        safe_layout_preview = (
-            tool_name == "save_playbook_layout_only"
-            and bool(arguments.get("dry_run", True))
-        )
-        if tool_name not in config.enabled_tools and not safe_layout_preview:
-            if tool_name in TOOL_SCHEMAS:
-                text = (f"Tool '{tool_name}' is disabled. Enable it in the SOAR MCP Server "
-                        f"asset configuration and run Test Connectivity.")
-            else:
-                text = f"Unknown tool '{tool_name}'. Call tools/list to see available tools."
-            self._audit_tool_call(token_verification, tool_name, arguments,
-                                  outcome="denied:disabled")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
-
-        if (token_verification is not None
-                and token_verification.allowed_tools is not None
-                and tool_name not in token_verification.allowed_tools):
-            text = (f"Tool '{tool_name}' is not in this MCP token's allow-list. "
-                    f"Allowed: {sorted(token_verification.allowed_tools) or 'none'}")
-            self._audit_tool_call(token_verification, tool_name, arguments,
-                                  outcome="denied:scoped")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
-
-        # SPEC-MCP MCP-L01/L02: agent-principal tokens get no direct read tools.
-        # Same predicate as tools/list, so hidden == rejected. An admin-listed
-        # exception (agent_read_exceptions) proceeds but is marked in the audit.
+        if not isinstance(arguments, dict):
+            raise _InvalidParamsError("Tool arguments must be an object")
+        denial = tool_denial(tool_name, config, token_verification)
+        if denial:
+            self._audit_tool_call(token_verification, tool_name, arguments, outcome="denied:" + denial.reason)
+            return {"content": [{"type": "text", "text": denial.message}], "isError": True}
         outcome = "ok"
-        if self._agent_read_blocked(tool_name, config, token_verification):
-            agent_id = getattr(token_verification, "agent_id", None) or "-"
-            text = (f"\u26d4 USE_TOOL_BROKER \u2014 Tool '{tool_name}' is a direct SOAR read tool "
-                    f"and is not available to agent tokens. Read SOAR data through the "
-                    f"Tool Broker template for this need (agent_id={agent_id}).")
-            self._audit_tool_call(token_verification, tool_name, arguments,
-                                  outcome="denied:use_tool_broker")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
-        if (token_verification is not None
-                and getattr(token_verification, "principal_type", "mensch") == "agent"
-                and tool_name in READ_ONLY_TOOLS):
+        if getattr(token_verification, "principal_type", None) == "agent" and tool_name in READ_ONLY_TOOLS:
             outcome = "ok:agent_read_exception"
-        if self._broker_write_blocked(tool_name, token_verification):
-            text = (f"\u26d4 Tool '{tool_name}' is not a read tool. Broker tokens (principal_type = broker) "
-                    "can only call tools from READ_ONLY_TOOLS, regardless of their allow-list (MCP-L05).")
-            self._audit_tool_call(token_verification, tool_name, arguments,
-                                  outcome="denied:broker_write")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
-        if self._human_only_blocked(tool_name, token_verification):
-            text = (f"\u26d4 Tool '{tool_name}' is reserved for human analysts with a scoped MCP token "
-                    f"(principal_type = mensch); {getattr(token_verification, 'principal_type', '-')} "
-                    "tokens cannot approve actions.")
-            self._audit_tool_call(token_verification, tool_name, arguments,
-                                  outcome="denied:human_only")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
         # SPEC-MCP MCP-L04 (Phase 4.2): a broker call carries the broker's
         # context — broker_aufruf_id is the audit evidence and mandatory;
         # agent_id / lauf_id are optional. Results are capped at max_results.
@@ -554,7 +463,7 @@ class SoarMcpRestHandler(dict):
     def _is_tool_error(result_text: str) -> bool:
         """Best-effort MCP isError flag for existing text and structured JSON tool outputs."""
         text = result_text.lstrip()
-        if text.startswith(("Error:", "Error ")):
+        if text.startswith(("Error:", "Error ", "⛔")):
             return True
         try:
             payload = json.loads(text)
@@ -695,25 +604,6 @@ class SoarMcpRestHandler(dict):
         logger.warning("[SOAR MCP] Could not resolve SOAR base URL from phantom.rest, "
                        "mcp.conf, or asset config; refusing to derive it from request headers.")
         return ""
-
-    @staticmethod
-    def _persist_endpoint(base_url: str, asset_name: str) -> None:
-        try:
-            overrides_path = os.path.join(_app_dir, "local", "asset_overrides.json")
-            if not os.path.exists(overrides_path):
-                return
-            with open(overrides_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            endpoint = build_mcp_endpoint(base_url, asset_name)
-            if data.get("mcp_endpoint") == endpoint:
-                return
-            data["mcp_endpoint"] = endpoint
-            data["asset_name"]   = asset_name
-            data["base_url"]     = base_url
-            with open(overrides_path, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2)
-        except Exception:
-            pass
 
     # ── Legacy handle() stub (never called by SOAR but kept for local testing) ─
 
