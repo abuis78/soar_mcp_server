@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 import requests
 
+from soar_mcp_authorization import case_in_scope, check_case_scope
 from soar_mcp_config import (
     GATE_TOOLS,
     POLICY_MODE_INVALID,
@@ -173,9 +174,6 @@ def _err_str(info: dict) -> str:
 
 
 logger = logging.getLogger(__name__)
-
-# ── SOAR severity ordering (for min_severity filtering) ───────────────────────
-_SEVERITY_ORDER = {"high": 4, "medium": 3, "low": 2, "informational": 1, "": 0}
 
 # ── SOAR status labels ─────────────────────────────────────────────────────────
 _VALID_STATUSES = {"open", "closed", "resolved", "new", "in_progress"}
@@ -1178,42 +1176,6 @@ TOOL_SCHEMAS: dict[str, dict] = {
 # ==============================================================================
 
 
-def _case_in_scope(case: dict, config: McpServerConfig) -> bool:
-    """Return True if a case passes the configured MCP access controls
-    (min_severity and allowed_labels).
-
-    Enforced consistently across ALL case-accessing tools so the controls
-    cannot be bypassed via get_case/search_cases/list_artifacts/list_case_notes
-    (issue #41).
-    """
-    if config.min_severity:
-        min_sev = _SEVERITY_ORDER.get(config.min_severity, 0)
-        if _SEVERITY_ORDER.get((case.get("severity") or "").lower(), 0) < min_sev:
-            return False
-    if config.allowed_labels:
-        if (case.get("label") or "") not in config.allowed_labels:
-            return False
-    return True
-
-
-def _scope_guard(client: SoarApiClient, config: McpServerConfig, case_id: int) -> Optional[str]:
-    """Return an error string if the parent case is outside MCP scope, else None.
-
-    Used by child-object tools (list_artifacts, list_case_notes) so they cannot
-    be used to read data from cases the label/severity controls forbid (#41).
-    Only fetches the parent case when access controls are actually configured;
-    fails open on a transient fetch error (SOAR token remains the primary auth).
-    """
-    if not (config.min_severity or config.allowed_labels):
-        return None
-    case, err = client.get(f"container/{case_id}")
-    if err or not isinstance(case, dict):
-        return None
-    if not _case_in_scope(case, config):
-        return f"Case #{case_id} is outside the MCP-allowed scope (label/severity restriction)."
-    return None
-
-
 def tool_list_cases(client: SoarApiClient, config: McpServerConfig, args: dict) -> str:
     """List SOAR cases with optional filters."""
     limit = min(int(args.get("limit") or 20), config.max_results)
@@ -1246,7 +1208,7 @@ def tool_list_cases(client: SoarApiClient, config: McpServerConfig, args: dict) 
 
     # Apply the configured access controls (min_severity + allowed_labels).
     if scope_filtering:
-        items = [c for c in items if _case_in_scope(c, config)]
+        items = [c for c in items if case_in_scope(c, config)]
 
     note_hits(min(len(items), limit))  # D22: rows returned, observed here
     if not items:
@@ -1275,8 +1237,8 @@ def tool_get_case(client: SoarApiClient, config: McpServerConfig, args: dict) ->
 
     # Enforce the configured MCP access controls (issue #41) — a case outside
     # the allowed labels / below min_severity must not be readable by ID either.
-    if not _case_in_scope(data, config):
-        return f"Case #{case_id} is outside the MCP-allowed scope (label/severity restriction)."
+    if not case_in_scope(data, config):
+        return "Error: Case is outside the MCP-allowed scope (label/severity restriction)."
     note_hits(1)  # D22: one case record returned
 
     # Fetch artifact count
@@ -1342,7 +1304,7 @@ def tool_search_cases(client: SoarApiClient, config: McpServerConfig, args: dict
     items = data if isinstance(data, list) else data.get("data", [])
     # Enforce the configured MCP access controls (issue #41).
     if scope_filtering:
-        items = [c for c in items if _case_in_scope(c, config)]
+        items = [c for c in items if case_in_scope(c, config)]
     note_hits(min(len(items), limit))  # D22: rows returned, observed here
     if not items:
         return f"No cases found matching '{query}'."
@@ -1360,7 +1322,7 @@ def tool_list_artifacts(client: SoarApiClient, config: McpServerConfig, args: di
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = _scope_guard(client, config, case_id)
+    scope_err = check_case_scope(client, config, case_id)
     if scope_err:
         return scope_err
     art_type = args.get("artifact_type", "")
@@ -1426,7 +1388,7 @@ def tool_list_case_notes(client: SoarApiClient, config: McpServerConfig, args: d
     case_id, err_msg = _require_positive_int(args.get("case_id"), "case_id")
     if err_msg:
         return err_msg
-    scope_err = _scope_guard(client, config, case_id)
+    scope_err = check_case_scope(client, config, case_id)
     if scope_err:
         return scope_err
 
