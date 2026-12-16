@@ -38,6 +38,7 @@ from policy.client import (PolicyClient, PolicyClientError, PolicyDecision, appr
                            build_policy_client)
 from policy.held_actions import HeldAction, HeldActionStore
 from policy.observations import get_observation_store
+from soar_mcp_authorization import check_write_scope, write_case_id
 
 logger = logging.getLogger("soar_mcp.policy")
 
@@ -282,7 +283,7 @@ def decide_write_tool(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[soar_mcp.policy] service playbook lookup failed pid=%s: %s", pid, exc)
     asset_values: list = []
-    case_id = args.get("case_id", args.get("container_id"))
+    case_id = write_case_id(tool_name, args)
     if collect_values is not None and isinstance(case_id, int) and not isinstance(case_id, bool) and case_id > 0:
         try:
             asset_values = list(collect_values(client, config, case_id) or [])
@@ -547,6 +548,9 @@ def approve_action(
         return (f"⛔ No held action for freigabe_id={fid} on this SOAR host: unknown, expired or already "
                 "redeemed. The requester must request the action again. Nothing was executed.")
 
+    denial = check_write_scope(held.tool, held.args, client, config)
+    if denial:
+        return denial
     try:
         status = pm.approve(fid, approver)
     except PolicyClientError as exc:

@@ -305,7 +305,7 @@ class ApprovalPlaybookTest(_Base):
         self.assertNotIn(("get", "playbook"), self.client.calls)
 
     def test_container_id_is_used_as_case(self):
-        self.call("create_artifact", {"container_id": 12, "name": "a"}, cfg=self._cfg_on())
+        self.call("delete_container", {"container_id": 12}, cfg=self._cfg_on())
         self.assertEqual(self._runs()[0]["container_id"], 12)
 
     def test_no_case_no_start(self):

@@ -58,3 +58,47 @@ def check_child_scope(client, config: McpServerConfig, record: dict) -> str | No
     if len(set(ids)) != 1:
         return _SCOPE_UNKNOWN
     return check_case_scope(client, config, ids[0])
+
+
+_CASE_WRITES = frozenset({
+    "add_case_note", "create_artifact", "run_playbook", "update_case_owner",
+    "update_case_severity", "update_case_status",
+})
+
+
+def write_case_id(tool: str, args: dict) -> int | None:
+    """Only case-bound tools can supply a case for policy enrichment or notification."""
+    if tool == "delete_container":
+        return args.get("container_id")
+    if tool in _CASE_WRITES:
+        return args.get("case_id")
+    return None
+
+
+def check_write_scope(tool: str, args: dict, client, config: McpServerConfig) -> str | None:
+    """Authorize the actual target before enrichment, approvals or confirmation."""
+    for flag in ("confirm", "force", "dry_run", "run_automation", "draft_mode"):
+        if flag in args and type(args[flag]) is not bool:
+            return f"Error: {flag} must be a boolean."
+    for key in ("case_id", "container_id", "playbook_id"):
+        if key in args and (type(args[key]) is not int or args[key] <= 0):
+            return f"Error: {key} must be a positive integer."
+    if tool == "create_artifact" and args.get("run_automation"):
+        return "Error: Implicit automation is disabled. Use a separately authorized playbook."
+
+    if tool == "create_container":
+        label = args.get("label") or config.test_container_label or "test"
+        severity = args.get("severity") or "low"
+        if not isinstance(label, str) or not isinstance(severity, str):
+            return _SCOPE_UNKNOWN
+        if not case_in_scope({"label": label.strip(), "severity": severity.strip()}, config):
+            return _SCOPE_DENIED
+    if tool in _CASE_WRITES or tool == "delete_container":
+        key = "container_id" if tool == "delete_container" else "case_id"
+        case_id = write_case_id(tool, args)
+        if case_id is None:
+            return f"Error: {key} must be a positive integer."
+        if any(args.get(k, case_id) != case_id for k in ("case_id", "container_id")):
+            return "Error: Conflicting case identifiers."
+        return check_case_scope(client, config, case_id)
+    return None

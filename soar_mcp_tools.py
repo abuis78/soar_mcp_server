@@ -33,7 +33,7 @@ from typing import Any, Optional
 
 import requests
 
-from soar_mcp_authorization import case_in_scope, check_case_scope, check_child_scope
+from soar_mcp_authorization import case_in_scope, check_case_scope, check_child_scope, check_write_scope
 from soar_mcp_config import (
     GATE_TOOLS,
     POLICY_MODE_INVALID,
@@ -1800,7 +1800,7 @@ def tool_create_artifact(client: SoarApiClient, config: McpServerConfig, args: d
         "type": art_type,
         "cef": cef_data,
         "source_data_identifier": f"mcp_created_{name}",
-        "run_automation": bool(args.get("run_automation", False)),
+        "run_automation": False,
     }
     data, err = client.post("artifact", body)
     if err:
@@ -1891,34 +1891,27 @@ def tool_delete_container(client: SoarApiClient, config: McpServerConfig, args: 
     # Safety (#117): a container counts as suite-owned (safe to delete) if its
     # label matches the configured test label OR its name starts with the
     # configured test-name prefix (e.g. "mcp_"). This works even where the label
-    # isn't literally "test". Anything else needs confirm=true.
-    confirm = bool(args.get("confirm", False))
+    # is not literally "test". An explicit confirmation cannot override scope.
+    confirm = args.get("confirm") is True
     test_label = (getattr(config, "test_container_label", "test") or "test").lower()
     name_prefix = getattr(config, "test_container_name_prefix", "mcp_") or "mcp_"
     existing, get_err = client.get(f"container/{container_id}")
-    if not isinstance(existing, dict):
-        # #126: fail-safe — if we cannot READ the container we cannot verify it is
-        # a test container, so refuse to delete unless the caller forces it.
-        if not confirm:
-            return (
-                f"Refusing to delete container #{container_id}: could not read it to "
-                f"verify it is a test container ({get_err or 'unexpected response'}). "
-                "Re-call with confirm=true if you are sure it is safe to delete."
-            )
-    else:
-        label = (existing.get("label") or "").lower()
-        cname = existing.get("name") or ""
-        suite_owned = (label == test_label) or cname.startswith(name_prefix)
-        if not suite_owned and not confirm:
-            return (
-                f"Refusing to delete container #{container_id}: label "
-                f"'{existing.get('label') or 'none'}' != configured test label "
-                f"'{test_label}' and name does not start with '{name_prefix}'. This does "
-                "not look like an MCP test container. Re-call with confirm=true if you "
-                "are sure, or set [safety] test_container_label / "
-                "test_container_name_prefix to match your test objects."
-            )
-
+    if get_err or not isinstance(existing, dict) or existing.get("id") != container_id:
+        return f"Error: Refusing to delete container #{container_id}: could not read it to verify ownership."
+    if not case_in_scope(existing, config):
+        return "Error: Refusing to delete a container outside the MCP-allowed scope."
+    label = (existing.get("label") or "").lower()
+    cname = existing.get("name") or ""
+    suite_owned = (label == test_label) or cname.startswith(name_prefix)
+    if not suite_owned and not confirm:
+        return (
+            f"Error: Refusing to delete container #{container_id}: label "
+            f"'{existing.get('label') or 'none'}' != configured test label "
+            f"'{test_label}' and name does not start with '{name_prefix}'. This does "
+            "not look like an MCP test container. Re-call with confirm=true if you "
+            "are sure, or set [safety] test_container_label / "
+            "test_container_name_prefix to match your test objects."
+        )
     data, err = client.delete(f"container/{container_id}")
     if err:
         # #117: a create/update-capable token often still lacks delete permission.
@@ -5571,6 +5564,15 @@ def call_tool(
         return _approve_action(arguments, client, config, principal,
                                dispatch=lambda held_tool, held_args: _TOOL_HANDLERS[held_tool](client, config, held_args))
 
+    if tool_name in _WRITE_TOOLS:
+        mode = policy_effective_mode(config)
+        if mode == POLICY_MODE_INVALID:
+            from policy.service_gate import invalid_policy_mode_message
+            return invalid_policy_mode_message()
+        denied = check_write_scope(tool_name, arguments, client, config)
+        if denied:
+            return denied
+
     # Resolve run_playbook's playbook_name -> playbook_id BEFORE any gate, so a
     # name invocation can never bypass the policy gate (#148). Canonicalize to
     # playbook_id (drop the name) so name- and id-invocations share the same
@@ -5589,11 +5591,6 @@ def call_tool(
     #   anything else         -> invalid: every write tool refused (fail-closed)
     # Read tools never pass through a gate.
     if tool_name in _WRITE_TOOLS:
-        mode = policy_effective_mode(config)
-        if mode == POLICY_MODE_INVALID:
-            from policy.service_gate import invalid_policy_mode_message
-            logger.warning("[soar_mcp.policy] policy_mode invalid -> refusing write tool %s", tool_name)
-            return invalid_policy_mode_message()
         if mode == POLICY_MODE_SERVICE:
             from policy.service_gate import decide_write_tool
             policy_msg = decide_write_tool(tool_name, arguments, client, config, principal,

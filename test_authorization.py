@@ -14,9 +14,9 @@ class AuthorizationTests(unittest.TestCase):
         self.handler = dict.__new__(SoarMcpRestHandler)
         self.allowed = {"id": 7, "label": "public", "severity": "high"}
 
-    def invoke(self, name, identity=None, **args):
+    def invoke(self, tool, identity=None, **args):
         return self.handler._handle_tools_call(
-            {"name": name, "arguments": args}, self.client, self.cfg, identity)
+            {"name": tool, "arguments": args}, self.client, self.cfg, identity)
 
     def test_unverified_parent_stops_child_requests(self):
         for name in ("list_artifacts", "list_case_notes"):
@@ -66,3 +66,38 @@ class AuthorizationTests(unittest.TestCase):
         self.client.get.return_value = (dict(self.allowed, severity="low"), None)
         self.assertTrue(self.invoke("list_action_runs", case_id=7)["isError"])
         self.client.get.assert_called_once_with("container/7")
+
+    def test_existing_case_writes_stop_before_policy_or_confirmation(self):
+        self.cfg.require_confirmation = True
+        self.cfg.policy_mode, self.cfg.policy_service_url = "service", "https://pm.invalid"
+        for name in ("add_case_note", "update_case_status", "update_case_owner", "update_case_severity",
+                     "create_artifact", "run_playbook", "delete_container"):
+            key = "container_id" if name == "delete_container" else "case_id"
+            for reply in ((dict(self.allowed, label="other"), None), (None, "timeout")):
+                with self.subTest(tool=name, parent=reply):
+                    self.client.reset_mock()
+                    self.client.get.return_value = reply
+                    result = self.invoke(name, **{key: 7}, playbook_name="Example", confirm=True)
+                    self.assertTrue(result["isError"])
+                    self.client.get.assert_called_once_with("container/7")
+                    self.client.post.assert_not_called()
+                    self.client.delete.assert_not_called()
+
+    def test_allowed_write_and_scoped_creation(self):
+        self.cfg.enable_test_harness = True
+        self.client.get.return_value = (self.allowed, None)
+        self.client.post.return_value = ({"id": 7}, None)
+        self.assertFalse(self.invoke("add_case_note", case_id=7, note="ok")["isError"])
+        self.client.post.reset_mock()
+        for label, severity in (("private", "high"), ("public", "low")):
+            self.assertTrue(self.invoke("create_container", label=label, severity=severity, name="x")["isError"])
+        self.client.post.assert_not_called()
+        self.assertFalse(self.invoke("create_container", label="public", severity="high", name="x")["isError"])
+
+    def test_ambiguous_targets_and_implicit_automation_are_rejected(self):
+        for args in ({"case_id": 7.9}, {"case_id": True}, {"case_id": "7"},
+                     {"case_id": 7, "container_id": 8}, {"case_id": 7, "run_automation": "false"},
+                     {"case_id": 7, "run_automation": True}):
+            self.assertTrue(self.invoke("create_artifact", **args)["isError"])
+        self.assertTrue(self.invoke("delete_container", container_id=7, confirm="false")["isError"])
+        self.assertEqual(self.client.mock_calls, [])
